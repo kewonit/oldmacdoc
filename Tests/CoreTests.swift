@@ -1131,6 +1131,33 @@ final class LiveMenuStateTests: XCTestCase {
         XCTAssertTrue(AppleMenuFreshness.needsRead(readAt: 100, usedSince: false, now: 50))
     }
 
+    func testRememberedMenusSurviveBeingSavedAndOldOnesAreDropped() throws {
+        var snapshot = AppleMenuSnapshot()
+        var recent = DockMenuItem.submenu("Open Recent", [.item("Notes.txt", .apple(AppleMenuPath(indexes: [2, 0], titles: ["Open Recent", "Notes.txt"]))),
+                                                          .separator])
+        recent.optionTitle = "Clear"
+        recent.optionCommand = DockCommand.none
+        snapshot.groups = [[.item("New Window", .apple(AppleMenuPath(indexes: [0], titles: ["New Window"])), mark: .check), recent]]
+        snapshot.openAtLogin = true
+        snapshot.openAtLoginPath = AppleMenuPath(indexes: [4, 1], titles: ["Options", "Open at Login"])
+        snapshot.assignTo = [.header("Assign To"), .item("None", .apple(AppleMenuPath(indexes: [4, 5], titles: ["Options", "None"])), enabled: false)]
+        snapshot.canShowAllWindows = true
+        var hung = AppleMenuSnapshot()
+        hung.notResponding = true
+        var archive = AppleMenuArchive()
+        archive.menus = ["com.apple.Safari|running": .init(snapshot: snapshot, readAt: 1000),
+                         "old|not running": .init(snapshot: snapshot, readAt: 1000 - AppleMenuArchive.maxAge),
+                         "ahead|running": .init(snapshot: snapshot, readAt: 2000),
+                         "hung|running": .init(snapshot: hung, readAt: 1000)]
+        let decoded = try JSONDecoder().decode(AppleMenuArchive.self, from: JSONEncoder().encode(archive))
+        XCTAssertEqual(decoded, archive)
+        XCTAssertEqual(decoded.current(now: 1500), ["com.apple.Safari|running": .init(snapshot: snapshot, readAt: 1000)])
+        // A file written by a version that kept something else is left alone.
+        var other = archive
+        other.version += 1
+        XCTAssertTrue(other.current(now: 1500).isEmpty)
+    }
+
     func testChoiceRightAfterTheRowsChangeIsIgnored() {
         XCTAssertTrue(MenuTracking.acceptsChoice(rowsChangedAt: nil, now: 5))
         XCTAssertFalse(MenuTracking.acceptsChoice(rowsChangedAt: 5, now: 5.1))

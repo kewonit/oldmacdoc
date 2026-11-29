@@ -52,6 +52,21 @@ enum AppWindows {
         }
     }
 
+    /// Whether the app has a window on any desktop, as the window server lists them (owner, layer and size need
+    /// no permission). Accessibility lists only the windows on this desktop, so this is what says an app whose
+    /// windows are all on another one still has some to show. A window the app closed but kept counts too.
+    static func existOnAnyDesktop(pid: pid_t) -> Bool {
+        let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.contains { window in
+            guard (window[kCGWindowOwnerPID as String] as? pid_t) == pid, (window[kCGWindowLayer as String] as? Int) == 0,
+                  (window[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
+            // Not the small windows apps keep for their own use.
+            return frame.width >= 100 && frame.height >= 50
+        }
+    }
+
     /// Brings one window forward, out of the Dock if it was minimized, and its app with it.
     static func focus(_ window: AXUIElement, of app: NSRunningApplication) {
         if app.isHidden { app.unhide() }
@@ -102,6 +117,8 @@ final class AppleDockMenus {
     /// keyboard goes back to the app in front, not to the dock's own menu, so that menu shouldn't take losing
     /// it then as a sign to close.
     var hasKeyboard: Bool { onScreen.hasKeyboard }
+    /// Apple's menu has been asked for and may come up, and take the keyboard, at any moment.
+    var mayTakeKeyboard: Bool { onScreen.mayAppear }
 
     /// Apple's tile for the menu being opened: found once, used for the checks that follow.
     private var tileMemo: (key: String, at: TimeInterval, tile: AXUIElement?)?
@@ -141,6 +158,12 @@ final class AppleDockMenus {
             }))
         }
         // Started while nobody can see the screen (an update installed while the Mac is locked).
+        // What was read before OldMacDoc last quit: shown as it was, and read again at the next chance.
+        if let archive = JSONFile.load(AppleMenuArchive.self, from: Paths.appleMenusFile) {
+            for (key, record) in archive.current(now: Self.now) {
+                cache[key] = Entry(snapshot: record.snapshot, readAt: record.readAt, usedSince: true)
+            }
+        }
         screenMayBeHidden("start")
     }
 
@@ -165,6 +188,47 @@ final class AppleDockMenus {
     /// Remembers what was read for `key`, asked for at `asked`: still out of date if the app was touched since.
     private func store(_ snapshot: AppleMenuSnapshot, for key: String, asked: TimeInterval) {
         cache[key] = Entry(snapshot: snapshot, readAt: Self.now, usedSince: (touchedAt[key] ?? -.infinity) >= asked)
+        scheduleSave()
+    }
+
+    // MARK: Between launches
+
+    /// Whether what's remembered is also kept on disk (`Paths.appleMenusFile`), so it's there from the first
+    /// right-click after OldMacDoc starts rather than only once the screen has been off. Off (App items in
+    /// menus is off), nothing is written and the file is removed: it can hold the names of recent files.
+    var keepsOnDisk = true {
+        didSet {
+            guard keepsOnDisk != oldValue else { return }
+            if keepsOnDisk {
+                scheduleSave()
+            } else {
+                saveWork?.cancel()
+                disk.async { try? FileManager.default.removeItem(at: Paths.appleMenusFile) }
+            }
+        }
+    }
+    private var saveWork: DispatchWorkItem?
+    /// Writes and removes the file in turn, off the main thread.
+    private let disk = DispatchQueue(label: "com.kewonit.oldmacdoc.apple-dock-menus.disk", qos: .utility)
+
+    /// Saves what's remembered, a moment after the last change (a pass over every app stores one after another).
+    private func scheduleSave() {
+        guard keepsOnDisk else { return }
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.keepsOnDisk else { return }
+            var archive = AppleMenuArchive()
+            archive.menus = self.cache.mapValues { AppleMenuArchive.Record(snapshot: $0.snapshot, readAt: $0.readAt) }
+            archive.menus = archive.current(now: Self.now)
+            self.disk.async {
+                let url = Paths.appleMenusFile
+                guard (try? JSONFile.save(archive, to: url)) != nil else { return }
+                // For this user only: it can hold the names of recent files.
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+        }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
     }
 
     /// What was last read from Apple's menu for `item`, running (with `pid`) or not, without reading it again.
@@ -190,16 +254,26 @@ final class AppleDockMenus {
     /// the queue doesn't open Apple's menu.
     private let showings = LockedCounter()
 
+    /// How long the keyboard and mouse must have been left alone before a locked Mac with a display lit counts
+    /// as unseen: someone at the lock screen is typing a password, and Apple's menu takes the keyboard.
+    static let lockedIdle: TimeInterval = 5
+
     /// Whether nobody can see the screen now: every display asleep, or the Mac locked (the lock screen is drawn
-    /// above Apple's menu). Asked of macOS each time rather than kept from notifications, as one can be missed
-    /// (nothing says the screen saver has gone if it's ended unusually). A screen saver that doesn't lock
-    /// doesn't count. Safe to call from any thread.
+    /// above Apple's menu) with nobody at the keyboard or mouse for a few seconds. Asked of macOS each time
+    /// rather than kept from notifications, as one can be missed (nothing says the screen saver has gone if
+    /// it's ended unusually). A screen saver that doesn't lock doesn't count. Safe to call from any thread.
     static func screenIsHidden() -> Bool {
-        if (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true { return true }
         var count: UInt32 = 0
         var displays = [CGDirectDisplayID](repeating: 0, count: 32)
-        guard CGGetOnlineDisplayList(32, &displays, &count) == .success, count > 0 else { return false }
-        return displays.prefix(Int(count)).allSatisfy { CGDisplayIsAsleep($0) != 0 }
+        if CGGetOnlineDisplayList(32, &displays, &count) == .success, count > 0,
+           displays.prefix(Int(count)).allSatisfy({ CGDisplayIsAsleep($0) != 0 }) { return true }
+        guard screenIsLocked(), let anyInput = CGEventType(rawValue: ~0) else { return false }
+        return CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInput) >= lockedIdle
+    }
+
+    /// Whether the Mac is locked, whatever its displays are doing. Safe to call from any thread.
+    static func screenIsLocked() -> Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
     }
 
     private func note(_ event: String) {
@@ -209,21 +283,30 @@ final class AppleDockMenus {
 
     private func screenShowing(_ why: String) {
         showings.increment()
-        hiddenWork?.cancel()
         note("\(why): stop")
+        // A sign it's coming back isn't proof that it has (the screen saver stops as the display goes dark, and
+        // that can arrive just after the display's own notice): the reading stops now, and a look follows.
+        screenMayBeHidden("after \(why)", after: 2)
     }
 
-    private func screenMayBeHidden(_ why: String) {
+    /// Looks, after a moment, whether the screen can't be seen, and starts reading if so. `waiting`: a look
+    /// repeated while the Mac is locked with someone still at it (not noted each time).
+    private func screenMayBeHidden(_ why: String, after delay: TimeInterval = 1, waiting: Bool = false) {
         hiddenWork?.cancel()
         // A moment for the display to go dark or the lock screen to come up completely, then a look.
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let hidden = Self.screenIsHidden()
-            self.note("\(why): hidden \(hidden)")
-            if hidden { self.readWhileHidden() }
+            if hidden || !waiting { self.note("\(why): hidden \(hidden)") }
+            if hidden {
+                self.readWhileHidden()
+            } else if Self.screenIsLocked() {
+                // Locked with a display lit and a key or the mouse only just touched: once it's been left alone.
+                self.screenMayBeHidden(why, after: Self.lockedIdle, waiting: true)
+            }
         }
         hiddenWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Reads, one app at a time, every menu that's missing or may be out of date, and stops as soon as the
@@ -238,8 +321,9 @@ final class AppleDockMenus {
         func next() {
             guard anyway || (Self.screenIsHidden() && showings.value == showing), !left.isEmpty else {
                 readingWhileHidden = false
-                // Stopped as the screen began to come back, but it's gone again (woken and slept mid-read): start over.
-                if !left.isEmpty, !anyway, Self.screenIsHidden() { screenMayBeHidden("again") }
+                // Stopped as the screen began to come back, but it's gone again (woken and slept mid-read), or it's
+                // still locked (someone touched a key and may walk away): look again, and start over if so.
+                if !left.isEmpty, !anyway, Self.screenIsHidden() || Self.screenIsLocked() { screenMayBeHidden("again") }
                 return
             }
             // As it is now: it may have opened or quit while the others were read.
@@ -248,7 +332,11 @@ final class AppleDockMenus {
                 next()
                 return
             }
-            read(app.item, pid: app.pid, windowTitles: nil, fresh: false, whileHidden: anyway ? nil : showing) { _ in next() }
+            read(app.item, pid: app.pid, windowTitles: nil, fresh: false, whileHidden: anyway ? nil : showing) { _ in
+                // Cut short as the screen began to come back: it's still to be read (even if it was the last).
+                if !anyway, self.showings.value != showing { left.insert(id, at: 0) }
+                next()
+            }
         }
         next()
     }
@@ -260,53 +348,69 @@ final class AppleDockMenus {
     /// that's slow to answer has really stopped responding. `windowTitles`: the app's windows, asked of it
     /// first if nil (and if it doesn't answer, its menu isn't read: the windows couldn't be told from its own
     /// items). `whileHidden`: only if, when its turn comes, the screen still can't be seen and hasn't shown
-    /// signs of coming back since `showings` was this. Asking again while a read is under way waits for it.
+    /// signs of coming back since `showings` was this. `unless`: asked on the background queue (so it must be
+    /// safe to call there) and, once true, Apple's menu isn't opened, or is closed unread if it was already asked
+    /// for: whoever wanted it has gone. Asking again while a read is under way waits for it, unless either can
+    /// be called off like that. When the wait for Apple's menu runs out, `done` is called at once with nil.
     func read(_ item: DockModel.Item, pid: pid_t?, windowTitles: Set<String>?, fresh: Bool, whileHidden: Int? = nil,
-              done: @escaping (AppleMenuSnapshot?) -> Void) {
+              unless: (() -> Bool)? = nil, done: @escaping (AppleMenuSnapshot?) -> Void) {
         guard AccessibilityAccess.isTrusted else { done(nil); return }
         let key = Self.key(item, pid: pid)
-        let job = "\(key)|\(fresh)|\(whileHidden != nil)"
+        // A read that can be called off is its caller's own: nobody else's answer depends on it.
+        let job = "\(key)|\(fresh)|\(whileHidden != nil)" + (unless == nil ? "" : "|\(UUID().uuidString)")
         if reading[job] != nil { reading[job]?.append(done); return }
         reading[job] = [done]
         let strings = strings
         let onScreen = onScreen
         let showings = showings
-        let stillHidden = { whileHidden.map { Self.screenIsHidden() && showings.value == $0 } ?? true }
+        let wanted = { (whileHidden.map { Self.screenIsHidden() && showings.value == $0 } ?? true) && unless?() != true }
+        let skipped = whileHidden != nil ? "skipped: the screen can be seen" : "skipped: no longer wanted"
         let queue = queue
         let asked = Self.now
         queue.async { [weak self] in
-            var outcome = "skipped: the screen can be seen"
-            var snapshot: AppleMenuSnapshot?
+            // The answer goes to the main thread once. When the wait for Apple's menu runs out that's at once,
+            // while this queue goes on watching for a menu that comes too late.
+            var delivered = false
+            func deliver(_ snapshot: AppleMenuSnapshot?, _ outcome: String) {
+                guard !delivered else { return }
+                delivered = true
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.results[key] = outcome
+                    // While it isn't responding Apple's menu leaves out the app's own items: that isn't kept, so
+                    // they're back as soon as it recovers.
+                    if let snapshot, !snapshot.notResponding { self.store(snapshot, for: key, asked: asked) }
+                    let waiting = self.reading.removeValue(forKey: job) ?? []
+                    waiting.forEach { $0(snapshot) }
+                }
+            }
             var titles = windowTitles
             if titles == nil {
                 titles = pid.map { AppWindows.read(pid: $0, appName: item.name).map { Set($0.map(\.info.title)) } } ?? []
             }
-            if titles == nil {
-                outcome = "skipped: the app didn't answer"
-            } else if stillHidden() {
-                if let tile = Self.findTile(for: item) {
-                    // Nobody's waiting on a read while the screen is hidden: Apple's Dock gets a little longer.
-                    let wait: TimeInterval = fresh ? 2.5 : whileHidden != nil ? 1 : 0.25
-                    let shownAt = ProcessInfo.processInfo.systemUptime
-                    if let nodes = Self.readMenu(of: tile, wait: wait, onScreen: onScreen, queue: queue, unless: { !stillHidden() }) {
-                        snapshot = AppleMenuMirror.parse(nodes, windowTitles: titles ?? [], isRunning: pid != nil, strings: strings)
-                        outcome = (snapshot!.notResponding ? "not responding" : "\(snapshot!.groups.count) groups")
-                            + String(format: " (opened after %.2f)", shownAt)
-                    } else {
-                        outcome = stillHidden() ? "no menu" : "skipped: the screen can be seen"
-                    }
-                } else {
-                    outcome = "no tile"
-                }
+            guard let titles else {
+                deliver(nil, "skipped: the app didn't answer")
+                return
             }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.results[key] = outcome
-                // While it isn't responding Apple's menu leaves out the app's own items: that isn't kept, so they're
-                // back as soon as it recovers.
-                if let snapshot, !snapshot.notResponding { self.store(snapshot, for: key, asked: asked) }
-                let waiting = self.reading.removeValue(forKey: job) ?? []
-                waiting.forEach { $0(snapshot) }
+            guard wanted() else {
+                deliver(nil, skipped)
+                return
+            }
+            guard let tile = Self.findTile(for: item) else {
+                deliver(nil, "no tile")
+                return
+            }
+            // Nobody's waiting on a read while the screen is hidden: Apple's Dock gets a little longer.
+            let wait: TimeInterval = fresh ? 2.5 : whileHidden != nil ? 1 : 0.25
+            let shownAt = ProcessInfo.processInfo.systemUptime
+            let nodes = Self.readMenu(of: tile, wait: wait, onScreen: onScreen, queue: queue, unless: { !wanted() },
+                                      timedOut: { deliver(nil, wanted() ? "no menu" : skipped) })
+            if let nodes {
+                let snapshot = AppleMenuMirror.parse(nodes, windowTitles: titles, isRunning: pid != nil, strings: strings)
+                deliver(snapshot, (snapshot.notResponding ? "not responding" : "\(snapshot.groups.count) groups")
+                    + String(format: " (opened after %.2f)", shownAt))
+            } else {
+                deliver(nil, wanted() ? "no menu" : skipped)
             }
         }
     }
@@ -330,10 +434,10 @@ final class AppleDockMenus {
                 if let menu = Self.openMenu(of: tile, wait: 1.5, onScreen: onScreen, queue: queue) {
                     var snapshot = AppleMenuMirror.parse(Self.nodes(axChildren(menu), depth: 0), windowTitles: windowTitles,
                                                          isRunning: pid != nil, strings: strings)
-                    // Read before the press: Open at Login is about to change.
-                    if path.titles.last == strings[.openAtLogin], let on = snapshot.openAtLogin { snapshot.openAtLogin = !on }
-                    fresh = snapshot
                     pressed = Self.press(path, in: menu)
+                    // Read before the press: if it took, Open at Login has changed since.
+                    if pressed, path.titles.last == strings[.openAtLogin], let on = snapshot.openAtLogin { snapshot.openAtLogin = !on }
+                    fresh = snapshot
                     // Pressed, Apple's menu closes by itself; otherwise `press` cancelled it.
                     Self.waitUntilClosed(menu, of: tile)
                     onScreen.closed()
@@ -348,9 +452,20 @@ final class AppleDockMenus {
         }
     }
 
-    /// Whether Apple's Dock has a tile for `item` (found without opening anything).
+    /// What `hasTile` last found for each app, for when Apple's Dock may be too busy to say.
+    private var knownTiles: [String: Bool] = [:]
+
+    /// Whether Apple's Dock has a tile for `item` (found without opening anything). While Apple's Dock is being
+    /// waited on for a menu (an app that isn't answering can hold it up) it may not answer this either, so
+    /// what it said last time stands, rather than a menu that loses its Options rows.
     func hasTile(for item: DockModel.Item) -> Bool {
-        AccessibilityAccess.isTrusted && tile(for: item) != nil
+        guard AccessibilityAccess.isTrusted else { return false }
+        let key = Self.key(item)
+        let busy = onScreen.isAwaited
+        if busy, let known = knownTiles[key] { return known }
+        let found = tile(for: item) != nil
+        if found || !busy { knownTiles[key] = found }
+        return found
     }
 
     /// App Exposé for `item`, as Apple's Show All Windows does.
@@ -432,7 +547,8 @@ final class AppleDockMenus {
     /// not to open it after all; one that comes late is watched for a little longer and closed. Background
     /// queue only: one menu at a time.
     private static func openMenu(of tile: AXUIElement, wait: TimeInterval, onScreen: AppleMenuOnScreen,
-                                 queue: DispatchQueue, unless: @escaping () -> Bool = { false }) -> AXUIElement? {
+                                 queue: DispatchQueue, unless: @escaping () -> Bool = { false },
+                                 timedOut: () -> Void = {}) -> AXUIElement? {
         let gap = AppleMenuOnScreen.gap - onScreen.sinceClosed
         if gap > 0 { usleep(useconds_t(gap * 1_000_000)) }
         guard !unless() else { return nil }
@@ -440,24 +556,42 @@ final class AppleDockMenus {
         AXUIElementPerformAction(tile, "AXShowMenu" as CFString)
         // Waits for it, but stops waiting at once if `unless` turns (the screen is coming back).
         if let menu = poll(for: wait, { shownMenu(of: tile) }, until: unless) {
+            onScreen.shown()
             guard unless() else { return menu }
             close(menu, of: tile, onScreen: onScreen)
             return nil
         }
+        // Whoever asked has their answer now, rather than after the watching that follows.
+        timedOut()
         // Too late to use, but it may still come: if it does, close it, so it isn't left at the edge of the screen;
-        // and look again a while later, in case Apple's Dock is slower still (just restarted, or busy).
+        // and keep looking for a while, in case Apple's Dock is slower still (just restarted, or busy).
         if let late = poll(for: 1.5, { shownMenu(of: tile) }) {
+            onScreen.shown()
             close(late, of: tile, onScreen: onScreen)
             return nil
         }
         onScreen.closed()
-        for delay in [3.0, 8.0] {
-            queue.asyncAfter(deadline: .now() + delay) {
-                guard let stray = shownMenu(of: tile) else { return }
+        watchForStrayMenu(of: tile, for: 8, onScreen: onScreen, queue: queue)
+        return nil
+    }
+
+    /// Looks every tenth of a second, for `seconds`, for a menu Apple's Dock shows long after it was asked for,
+    /// and closes it. Each look takes its turn on the queue, between openings, so it never closes a menu that
+    /// another opening asked for (and waits while one is under way).
+    private static func watchForStrayMenu(of tile: AXUIElement, for seconds: TimeInterval, onScreen: AppleMenuOnScreen,
+                                          queue: DispatchQueue) {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        onScreen.watching(until: deadline)
+        func look() {
+            if let stray = shownMenu(of: tile) {
+                onScreen.shown()
                 close(stray, of: tile, onScreen: onScreen)
+                onScreen.watching(until: -.infinity)
+            } else if ProcessInfo.processInfo.systemUptime < deadline {
+                queue.asyncAfter(deadline: .now() + 0.1) { look() }
             }
         }
-        return nil
+        queue.asyncAfter(deadline: .now() + 0.1) { look() }
     }
 
     private static func close(_ menu: AXUIElement, of tile: AXUIElement, onScreen: AppleMenuOnScreen) {
@@ -468,8 +602,9 @@ final class AppleDockMenus {
 
     /// Reads Apple's menu on `tile` and closes it again.
     private static func readMenu(of tile: AXUIElement, wait: TimeInterval, onScreen: AppleMenuOnScreen, queue: DispatchQueue,
-                                 unless: @escaping () -> Bool) -> [AppleMenuNode]? {
-        guard let menu = openMenu(of: tile, wait: wait, onScreen: onScreen, queue: queue, unless: unless) else { return nil }
+                                 unless: @escaping () -> Bool, timedOut: () -> Void) -> [AppleMenuNode]? {
+        guard let menu = openMenu(of: tile, wait: wait, onScreen: onScreen, queue: queue, unless: unless,
+                                  timedOut: timedOut) else { return nil }
         let nodes = Self.nodes(axChildren(menu), depth: 0)
         close(menu, of: tile, onScreen: onScreen)
         return nodes
@@ -531,8 +666,13 @@ final class AppleMenuOnScreen {
     /// How long after one of Apple's menus closes before another is asked for.
     static let gap: TimeInterval = 0.4
     private let lock = NSLock()
+    /// Asked for, and not closed or given up on yet.
     private var isUp = false
+    /// Seen on screen: only then has it taken the keyboard.
+    private var isShown = false
     private var closedAt: TimeInterval = -.infinity
+    /// When one that had been seen on screen closed.
+    private var keyboardFreedAt: TimeInterval = -.infinity
 
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -544,8 +684,27 @@ final class AppleMenuOnScreen {
     /// How many times it has been asked to open.
     var opens: Int { locked { openCount } }
     func opened() { locked { isUp = true; openCount += 1 } }
-    func closed() { locked { isUp = false; closedAt = ProcessInfo.processInfo.systemUptime } }
+    func shown() { locked { isShown = true } }
+    func closed() {
+        locked {
+            let now = ProcessInfo.processInfo.systemUptime
+            if isShown { keyboardFreedAt = now }
+            isUp = false
+            isShown = false
+            closedAt = now
+        }
+    }
     var sinceClosed: TimeInterval { locked { ProcessInfo.processInfo.systemUptime - closedAt } }
-    /// Up, or closed less than 0.3 s ago (the keyboard takes a moment to come back).
-    var hasKeyboard: Bool { locked { isUp || ProcessInfo.processInfo.systemUptime - closedAt < 0.3 } }
+    /// On screen, or closed less than 0.3 s ago (the keyboard takes a moment to come back). Not while it's only
+    /// been asked for: Apple's Dock can take seconds to show it, and whatever takes the keyboard meanwhile
+    /// isn't Apple's menu.
+    var hasKeyboard: Bool { locked { isShown || ProcessInfo.processInfo.systemUptime - keyboardFreedAt < 0.3 } }
+    /// Asked for and not seen yet: it may come up at any moment, and Apple's Dock is busy bringing it.
+    var isAwaited: Bool { locked { isUp && !isShown } }
+
+    /// Until when one that didn't come in time is still watched for (system uptime).
+    private var watchedUntil: TimeInterval = -.infinity
+    func watching(until: TimeInterval) { locked { watchedUntil = until } }
+    /// It may come up, and take the keyboard, at any moment: asked for and not seen yet, or late and watched for.
+    var mayAppear: Bool { locked { (isUp && !isShown) || ProcessInfo.processInfo.systemUptime < watchedUntil } }
 }

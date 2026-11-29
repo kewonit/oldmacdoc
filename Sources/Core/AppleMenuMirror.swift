@@ -14,8 +14,6 @@ struct AppleMenuNode: Equatable {
     var isSeparator: Bool { title.isEmpty && !isEnabled && children.isEmpty }
 }
 
-/// What OldMacDoc takes from Apple's menu for an app. Everything OldMacDoc can do itself (Keep in
-/// Dock, Show in Finder, Hide, Quit) is left out: Keep in Dock in particular is about Apple's own pins.
 /// When a remembered copy of an app's menu in Apple's Dock is worth reading again. Each read flickers at
 /// the screen's edge, so it's read again only once it may have changed: the app has been used since
 /// (recent files, items that depend on what it's doing), or it's been a while (Music's controls).
@@ -32,7 +30,9 @@ enum AppleMenuFreshness {
     }
 }
 
-struct AppleMenuSnapshot: Equatable {
+/// What OldMacDoc takes from Apple's menu for an app. Everything OldMacDoc can do itself (Keep in
+/// Dock, Show in Finder, Hide, Quit) is left out: Keep in Dock in particular is about Apple's own pins.
+struct AppleMenuSnapshot: Equatable, Codable {
     var notResponding = false
     /// The app's own items, then its recent documents or folders, as groups of rows that replay Apple's.
     var groups: [[DockMenuItem]] = []
@@ -41,6 +41,32 @@ struct AppleMenuSnapshot: Equatable {
     /// The Assign To title and its choices.
     var assignTo: [DockMenuItem] = []
     var canShowAllWindows = false
+}
+
+/// The apps' menus as kept on disk between launches, so they're there from the first right-click rather than
+/// only once the screen has been off. They're shown as they were, and read again at the next chance.
+struct AppleMenuArchive: Equatable, Codable {
+    struct Record: Equatable, Codable {
+        var snapshot: AppleMenuSnapshot
+        /// When it was read (seconds since the reference date).
+        var readAt: TimeInterval
+    }
+
+    /// Goes up when what's kept changes shape: a file from another version is left unread.
+    static let currentVersion = 1
+    /// A menu not read for this long belongs to an app that has left the dock: it isn't kept.
+    static let maxAge: TimeInterval = 30 * 24 * 3600
+
+    var version = AppleMenuArchive.currentVersion
+    /// By app and by whether it was running (`AppleDockMenus`' keys).
+    var menus: [String: Record] = [:]
+
+    /// The menus worth keeping at `now`: not those read too long ago, after `now` (the clock was set back), or
+    /// while the app wasn't responding (Apple's menu leaves out the app's own items then).
+    func current(now: TimeInterval) -> [String: Record] {
+        guard version == Self.currentVersion else { return [:] }
+        return menus.filter { $0.value.readAt <= now && now - $0.value.readAt < Self.maxAge && !$0.value.snapshot.notResponding }
+    }
 }
 
 enum AppleMenuMirror {

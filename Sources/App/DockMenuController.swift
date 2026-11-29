@@ -14,6 +14,9 @@ final class DockMenuController {
     /// While this is true, losing the keyboard doesn't close the menu: Apple's Dock menu is being read and has
     /// it for a moment. The menu takes it back once that's over. (Switching apps still closes it.)
     var keyboardLent: (() -> Bool)?
+    /// Apple's menu has been asked for and hasn't been seen yet. If the keyboard goes then, it's a moment
+    /// before it can be told whether Apple's menu took it (it stays open) or something else did (it closes).
+    var keyboardMayBeLent: (() -> Bool)?
 
     private(set) var isOpen = false
     /// Following a mouse button held since the menu opened (press, drag, release).
@@ -113,6 +116,11 @@ final class DockMenuController {
                 levels[k].rowsView.highlighted = subHighlights[k - 1]
             }
             root.rowsView.highlighted = moved
+            // What was waiting to open or close a submenu was for a row as it was numbered before. If the
+            // pointer is on the menu, the highlight (and that wait) follow it as it is now.
+            pendingSubmenu?.cancel()
+            let pointer = NSEvent.mouseLocation
+            if hit(pointer) != nil { hover(at: pointer) }
         } else {
             pendingSubmenu?.cancel()
             closeLevels(after: 0)
@@ -158,7 +166,17 @@ final class DockMenuController {
                 // Another window took the keyboard (a click in another app, the settings panel).
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    if self.keyboardLent?() == true { self.takeKeyboardBack() } else { self.close(notify: true, reason: "resignKey") }
+                    if self.keyboardLent?() == true {
+                        self.takeKeyboardBack()
+                    } else if self.keyboardMayBeLent?() == true {
+                        // Apple's menu is on its way and may be what took it: by now it would have been seen.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                            guard let self, self.isOpen, let root = self.levels.first, !root.panel.isKeyWindow else { return }
+                            if self.keyboardLent?() == true { self.takeKeyboardBack() } else { self.close(notify: true, reason: "resignKey") }
+                        }
+                    } else {
+                        self.close(notify: true, reason: "resignKey")
+                    }
                 }
             }
         }

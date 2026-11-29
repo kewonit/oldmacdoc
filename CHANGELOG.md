@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.6
+
+- **App items are there as soon as you log in.** An app's own items and recent files are now remembered between launches, instead of being missing each time OldMacDoc starts until your screen has been off. They're kept in OldMacDoc's cache on your Mac, and removed if you turn App items in menus off.
+- **Show All Windows is back for apps on another desktop.** It no longer waits for your screen to have been off.
+- **Menus are never read under you at the lock screen.** While your Mac is locked with the display on, they're read only once the keyboard and mouse have been left alone for a few seconds.
+- **A slow app's menu behaves.** Closing it calls off the check on the app, Spotlight and other panels no longer lose the keyboard to it, and with VoiceOver it's announced, opens sooner and is called off by a click elsewhere.
+- Fixes from a review of 1.2.5: menus are read when the display sleeps during a screen saver, a late menu from Apple's Dock is closed promptly, and Open at Login keeps its mark if the change didn't take.
+
 ## 1.2.5
 
 - **No more flicker when you right-click.** Opening an app's menu no longer makes Apple's hidden Dock flash its own menu at the edge of the screen.

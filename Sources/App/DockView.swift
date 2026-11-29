@@ -168,7 +168,15 @@ final class DockView: NSView, NSDraggingSource {
     /// With VoiceOver (whose system menu can't change once open), an app's menu waiting for Apple's to say
     /// whether the app has stopped responding: where it opens, whether a button may still be down, and the
     /// app that was in front (if another comes in front meanwhile, it doesn't open).
-    private var pendingMenu: (anchor: CGRect, held: Bool, front: pid_t?)?
+    private var pendingMenu: (anchor: CGRect, held: Bool, front: pid_t?)? {
+        didSet { watchPendingMenu(pendingMenu != nil) }
+    }
+    /// While a menu is waiting to open: a click anywhere else, another desktop or sleep calls it off.
+    private var pendingMonitors: [Any] = []
+    private var pendingObservers: [NSObjectProtocol] = []
+    /// Goes up each time a menu closes, so a read of Apple's menu still waiting its turn for that menu can tell
+    /// (from its own queue) that nobody wants it any more.
+    private let menuCloses = LockedCounter()
     let dockMenu = DockMenuController()
     let stacks = StackController()
     /// The folder whose stack is open (Fan or Grid; a List is a menu).
@@ -265,6 +273,8 @@ final class DockView: NSView, NSDraggingSource {
         })
         dockMenu.onClose = { [weak self] in self?.menuClosed() }
         dockMenu.keyboardLent = { [weak self] in self?.appleMenus.hasKeyboard ?? false }
+        dockMenu.keyboardMayBeLent = { [weak self] in self?.appleMenus.mayTakeKeyboard ?? false }
+        appleMenus.keepsOnDisk = settings.settings.appleMenuItems
         appleMenus.appsToRead = { [weak self] in
             guard let self, self.settings.settings.appleMenuItems else { return [] }
             return self.model.items.filter { !$0.isStack }.map { item in
@@ -1198,6 +1208,12 @@ final class DockView: NSView, NSDraggingSource {
         }.prefix(count).map { $0 }
     }
 
+    /// App items in menus was switched on or off: what's remembered of Apple's menus is kept on disk only while
+    /// it's on.
+    func appleMenuItemsChanged() {
+        appleMenus.keepsOnDisk = settings.settings.appleMenuItems
+    }
+
     #if DEBUG
     /// Debug hook: show the pressed state on the tile at `x` (nil clears it).
     func debugPress(at x: CGFloat?) {
@@ -1277,8 +1293,14 @@ final class DockView: NSView, NSDraggingSource {
         if let id = pressedID {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.pressedID == id, self.dragID == nil else { return }
-                // The icon that was pressed, wherever it is now (the row may have moved meanwhile).
-                self.showMenu(for: id, trigger: .hold)
+                // From the run loop rather than from here, a block on the main queue: with VoiceOver the menu is a
+                // system one that tracks in a loop of its own, and the main queue would run nothing else until
+                // it closed.
+                RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                    guard let self, self.pressedID == id, self.dragID == nil else { return }
+                    // The icon that was pressed, wherever it is now (the row may have moved meanwhile).
+                    self.showMenu(for: id, trigger: .hold)
+                }
             }
             holdWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + AutoHide.holdForMenu, execute: work)
@@ -1692,12 +1714,39 @@ final class DockView: NSView, NSDraggingSource {
         // and shows Application Not Responding in place if Apple's Dock says so (with VoiceOver it waits).
         if NSWorkspace.shared.isVoiceOverEnabled {
             pendingMenu = (anchor, held, NSWorkspace.shared.frontmostApplication?.processIdentifier)
+            // Nothing is on screen yet: VoiceOver says why.
+            NSAccessibility.post(element: window, notification: .announcementRequested,
+                                 userInfo: [.announcement: "Checking whether \(item.name) is responding",
+                                            .priority: NSAccessibilityPriorityLevel.high.rawValue])
         } else {
             presentMenu(items, anchor: anchor, held: held)
         }
         let generation = menuGeneration
-        appleMenus.read(item, pid: base.pid, windowTitles: Set(base.state.windows.map(\.title)), fresh: fresh) { [weak self] snapshot in
+        // If this menu closes first, Apple's isn't opened for it, or is closed the moment it shows.
+        let closes = menuCloses.value
+        appleMenus.read(item, pid: base.pid, windowTitles: Set(base.state.windows.map(\.title)), fresh: fresh,
+                        unless: { [menuCloses] in menuCloses.value != closes }) { [weak self] snapshot in
             self?.appleMenuRead(snapshot, generation: generation)
+        }
+    }
+
+    /// Watches, while a menu is waiting to open, for what should call it off (the menu controller watches
+    /// for these once a menu is open; a key can't be watched for, as OldMacDoc is never the active app).
+    private func watchPendingMenu(_ pending: Bool) {
+        pendingMonitors.forEach(NSEvent.removeMonitor)
+        pendingMonitors.removeAll()
+        let workspace = NSWorkspace.shared.notificationCenter
+        pendingObservers.forEach { workspace.removeObserver($0) }
+        pendingObservers.removeAll()
+        guard pending else { return }
+        let downs: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: downs, handler: { [weak self] _ in self?.closeMenu() }) {
+            pendingMonitors.append(monitor)
+        }
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.willSleepNotification] {
+            pendingObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.closeMenu()
+            })
         }
     }
 
@@ -1742,7 +1791,12 @@ final class DockView: NSView, NSDraggingSource {
         guard generation == menuGeneration, menuOpen, case .app(let item)? = menuSubject, let base = menuAppBase else { return }
         if let snapshot { menuAppleRead = snapshot }
         if pendingMenu != nil {
-            presentPendingMenu()
+            // From the run loop rather than from here, a block on the main queue: the system menu tracks in a
+            // loop of its own, and the main queue would run nothing else until it closed.
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                guard let self, generation == self.menuGeneration else { return }
+                self.presentPendingMenu()
+            }
         } else if dockMenu.isOpen {
             dockMenu.replaceItems(appMenuItems(item, base: base))
         }
@@ -1780,6 +1834,7 @@ final class DockView: NSView, NSDraggingSource {
     private func menuClosed() {
         guard menuOpen else { return }
         menuOpen = false
+        menuCloses.increment()
         menuTileID = nil
         // Hover and the label come back where the pointer is now, without waiting for it to move.
         hovered = nil
@@ -1861,8 +1916,9 @@ final class DockView: NSView, NSDraggingSource {
                 state.assignTo = AppleMenuMirror.markAssignTo(rows, assignment: live.assignment, strings: strings)
             }
         }
-        // As Apple's: only for an app with windows (those on other desktops, Apple's menu knows about).
-        state.canShowAllWindows = base.pid != nil && hasTile && (!state.windows.isEmpty || snapshot?.canShowAllWindows == true)
+        // As Apple's: only for an app with windows. Those on other desktops the app doesn't list, and what's
+        // remembered of Apple's menu may be missing or out of date, so the window server is asked.
+        state.canShowAllWindows = hasTile && (!state.windows.isEmpty || base.pid.map(AppWindows.existOnAnyDesktop(pid:)) == true)
         return DockMenuBuilder.app(state, strings: strings)
     }
 

@@ -20,6 +20,8 @@ enum Paths {
     static var settingsFile: URL { appSupport.appendingPathComponent("settings.json") }
     static var dockFile: URL { appSupport.appendingPathComponent("dock.json") }
     static var appleDockBackup: URL { appSupport.appendingPathComponent("apple-dock-backup.json") }
+    /// Each app's menu as last read from Apple's Dock (AppleMenuArchive). A cache: it's read again anyway.
+    static var appleMenusFile: URL { caches.appendingPathComponent("apple-menus.json") }
 
     @discardableResult
     static func ensure(_ url: URL) -> URL {

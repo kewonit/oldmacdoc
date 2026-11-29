@@ -4,13 +4,13 @@ import Foundation
 
 /// Replays one item of Apple's own Dock menu: where it was (indexes from the top, through any
 /// submenu) and what it was called there, to check it's still the same item.
-struct AppleMenuPath: Equatable, Hashable {
+struct AppleMenuPath: Equatable, Hashable, Codable {
     var indexes: [Int]
     var titles: [String]
 }
 
 /// What choosing a menu row does. Plain data, so menus are built and tested without AppKit.
-enum DockCommand: Equatable {
+enum DockCommand: Equatable, Codable {
     case none
     // Apps
     case open, hide, unhide, hideOthers, quit, forceQuit, relaunch
@@ -32,9 +32,9 @@ enum DockCommand: Equatable {
     case openFile(String)
 }
 
-struct DockMenuItem: Equatable {
-    enum Kind: Equatable { case item, separator, header }
-    enum Mark: Equatable { case none, check, diamond }
+struct DockMenuItem: Equatable, Codable {
+    enum Kind: String, Equatable, Codable { case item, separator, header }
+    enum Mark: String, Equatable, Codable { case none, check, diamond }
 
     var kind: Kind = .item
     var title = ""

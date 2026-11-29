@@ -218,6 +218,7 @@ final class DockWindowController {
         } else if old.showIndicators != new.showIndicators {
             view.layoutTiles(animated: true)
         }
+        if old.appleMenuItems != new.appleMenuItems { view.appleMenuItemsChanged() }
         if old.autoHide != new.autoHide {
             if new.autoHide { scheduleHide(after: 0.6) } else { setRevealed(true) }
             updateStuckCheck()
