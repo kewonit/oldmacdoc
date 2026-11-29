@@ -233,7 +233,9 @@ final class AppleDockMenus {
 
     /// What was last read from Apple's menu for `item`, running (with `pid`) or not, without reading it again.
     func remembered(for item: DockModel.Item, pid: pid_t?) -> AppleMenuSnapshot? {
-        cache[Self.key(item, pid: pid)]?.snapshot
+        // Without Accessibility its rows couldn't be chosen (and it may only be here from before a restart).
+        guard AccessibilityAccess.isTrusted else { return nil }
+        return cache[Self.key(item, pid: pid)]?.snapshot
     }
 
     /// Whether what's remembered for `item` is missing or may be out of date.
@@ -332,9 +334,10 @@ final class AppleDockMenus {
                 next()
                 return
             }
-            read(app.item, pid: app.pid, windowTitles: nil, fresh: false, whileHidden: anyway ? nil : showing) { _ in
-                // Cut short as the screen began to come back: it's still to be read (even if it was the last).
-                if !anyway, self.showings.value != showing { left.insert(id, at: 0) }
+            read(app.item, pid: app.pid, windowTitles: nil, fresh: false, whileHidden: anyway ? nil : showing) { snapshot in
+                // Not read, and the screen has begun to come back (a notice, or a key touched at the lock screen,
+                // which sends none): it was cut short and is still to be read, even if it was the last.
+                if snapshot == nil, !anyway, !(Self.screenIsHidden() && self.showings.value == showing) { left.insert(id, at: 0) }
                 next()
             }
         }
