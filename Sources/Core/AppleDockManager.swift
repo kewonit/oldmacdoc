@@ -160,6 +160,18 @@ final class AppleDockManager {
     /// left over from a lost session, already counts as unset). Unset means Apple's default: off.
     var usersAutohide: Bool { (backup ?? readCurrent()).autohide ?? false }
 
+    /// The user's own `autohide-delay`, nil when unset: the backup's while parked (the live value is
+    /// ours then), otherwise the live one. Our dock waits as long before it comes up.
+    var usersAutohideDelay: Double? { (backup ?? readCurrent()).autohideDelay }
+
+    /// The user's `autohide-time-modifier`, nil when unset. Parking leaves it alone, so it's read live.
+    /// Our dock's slides take as long as Apple's would.
+    var usersTimeModifier: Double? { (prefs.value(forKey: "autohide-time-modifier") as? NSNumber)?.doubleValue }
+
+    /// Whether the user has turned off Apple's attention bouncing (`no-bouncing`). Parking sets it, so
+    /// while parked the backup holds theirs; unset means Apple's default: icons bounce.
+    var usersNoBouncing: Bool { (backup ?? readCurrent()).noBouncing ?? false }
+
     func hide() {
         let me = Int32(getpid())
         if !isParked {

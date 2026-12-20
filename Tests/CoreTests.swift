@@ -1432,3 +1432,317 @@ final class DockClearanceTests: XCTestCase {
                        DockClearance.Record(before: before, full: fill, set: set))
     }
 }
+
+final class DockMotionTests: XCTestCase {
+    /// Apple's Dock (macOS 27.0.1, 60 fps capture, 85 pt tall): the visible height while it slid up and,
+    /// later, down, with the frames' capture times.
+    private let showSamples: [(Double, Double)] = [
+        (1.14704, 5), (1.16371, 14), (1.18038, 23), (1.19704, 33), (1.21371, 38), (1.23038, 49),
+        (1.24704, 59), (1.26371, 68), (1.28037, 72), (1.29704, 79), (1.31371, 83), (1.33037, 85),
+    ]
+    private let hideSamples: [(Double, Double)] = [
+        (3.91369, 84), (3.93035, 80), (3.94702, 78), (3.96369, 71), (3.98035, 63),
+        (3.99702, 53), (4.01369, 43), (4.03035, 32), (4.04702, 22), (4.08035, 10), (4.09702, 0),
+    ]
+    /// Two slides up abandoned part way (the pointer left the edge at `left`): Apple's Dock turned back.
+    private let reversals: [(left: Double, samples: [(Double, Double)])] = [
+        (1.1856, [(1.15380, 8), (1.17047, 16), (1.18714, 25), (1.20380, 30), (1.22047, 30), (1.23714, 29), (1.25380, 25),
+                  (1.27047, 21), (1.28714, 18), (1.30380, 13), (1.32047, 8), (1.33713, 0), (1.35380, 0)]),
+        (3.0691, [(3.00380, 12), (3.02047, 20), (3.03713, 25), (3.05380, 36), (3.07047, 46), (3.08713, 56), (3.10380, 56),
+                  (3.12046, 55), (3.13713, 53), (3.15380, 49), (3.17046, 43), (3.18713, 38), (3.20380, 31), (3.22046, 24),
+                  (3.23713, 20), (3.25380, 13), (3.27046, 7), (3.28713, 0), (3.30379, 0)]),
+    ]
+    private let height = 85.0
+
+    /// The smallest RMS error (in points) over start times just before the first sample (the first frame
+    /// that moved), as the capture can't say exactly when a slide began.
+    private func bestRMS(_ samples: [(Double, Double)], model: (Double, Double) -> Double) -> Double {
+        var best = Double.infinity
+        for ms in 0..<60 {
+            let start = samples[0].0 - Double(ms) / 1000
+            let sq = samples.reduce(0.0) { $0 + pow(model(start, $1.0) - $1.1, 2) }
+            best = min(best, (sq / Double(samples.count)).squareRoot())
+        }
+        return best
+    }
+
+    func testCurvesReachTheirEndsAndNeverGoBack() {
+        for easing in [DockMotion.showCurve, DockMotion.hideCurve, .bezier(DockMotion.menuFadeCurve), .smoothstep] {
+            XCTAssertEqual(easing.value(at: 0), 0)
+            XCTAssertEqual(easing.value(at: 1), 1)
+            XCTAssertEqual(easing.value(at: -1), 0)
+            XCTAssertEqual(easing.value(at: 2), 1)
+            var last = 0.0
+            for i in 1...200 {
+                let v = easing.value(at: Double(i) / 200)
+                XCTAssertGreaterThanOrEqual(v, last - 1e-9)
+                last = v
+            }
+        }
+        XCTAssertEqual(CubicBezier(0, 0, 1, 1).value(at: 0.3), 0.3, accuracy: 1e-6)
+        // CSS's `ease`.
+        XCTAssertEqual(CubicBezier(0.25, 0.1, 0.25, 1).value(at: 0.5), 0.8024, accuracy: 0.001)
+    }
+
+    func testSlidesFollowApplesCurves() {
+        let d = DockMotion.slideDuration(modifier: nil)
+        let up = bestRMS(showSamples) { start, t in self.height * DockMotion.showCurve.value(at: (t - start) / d) }
+        let down = bestRMS(hideSamples) { start, t in self.height * (1 - DockMotion.hideCurve.value(at: (t - start) / d)) }
+        XCTAssertLessThan(up, 3, "slide up")
+        XCTAssertLessThan(down, 3, "slide down")
+    }
+
+    func testMenuFadeFollowsApples() {
+        // Opacity frame by frame (60 fps) as Apple's Dock menu faded out.
+        let opacity = [1, 0.94, 0.83, 0.67, 0.52, 0.39, 0.28, 0.20, 0.14, 0.09, 0.06, 0.03, 0.01, 0]
+        for (i, o) in opacity.enumerated() {
+            let u = Double(i) / Double(opacity.count - 1)
+            XCTAssertEqual(1 - DockMotion.menuFadeCurve.value(at: u), o, accuracy: 0.01)
+        }
+        XCTAssertEqual(DockMotion.menuFadeDuration, Double(opacity.count - 1) / 60, accuracy: 0.01)
+    }
+
+    func testGlideTurnsBackAsApplesDockDoes() {
+        for (left, samples) in reversals {
+            var best = Double.infinity
+            // The capture doesn't say when the slide began, nor how long the Dock took to see the pointer go.
+            for ms in 0..<40 {
+                for latency in stride(from: 0.0, through: 0.04, by: 0.005) {
+                    let start = samples[0].0 - Double(ms) / 1000
+                    var g = Glide(value: 1, up: DockMotion.hideCurve, down: DockMotion.showCurve, duration: 0.2)
+                    g.retarget(0, at: start)
+                    var turned = false
+                    var sq = 0.0
+                    for (t, visible) in samples {
+                        if !turned, t >= left + latency {
+                            g.retarget(1, at: left + latency)
+                            turned = true
+                        }
+                        sq += pow(height * (1 - g.value(at: t)) - visible, 2)
+                    }
+                    best = min(best, (sq / Double(samples.count)).squareRoot())
+                }
+            }
+            XCTAssertLessThan(best, 2.5, "reversal after leaving at \(left)")
+        }
+    }
+
+    func testGlideTakesTheFullDurationFromRestAndNoMoreToTurnBack() {
+        var g = Glide(value: 0, up: .smoothstep, down: .smoothstep, duration: 0.2)
+        XCTAssertTrue(g.isSettled(at: 0))
+        g.retarget(1, at: 10)
+        XCTAssertEqual(g.value(at: 10), 0)
+        XCTAssertEqual(g.value(at: 10.1), 0.5, accuracy: 1e-9)
+        XCTAssertFalse(g.isSettled(at: 10.19))
+        XCTAssertTrue(g.isSettled(at: 10.2001))
+        XCTAssertEqual(g.value(at: 10.2001), 1)
+
+        // Turning back 50 ms in: from where it is, for twice as long as it had moved.
+        var h = Glide(value: 0, up: .smoothstep, down: .smoothstep, duration: 0.2)
+        h.retarget(1, at: 0)
+        let before = h.value(at: 0.05)
+        h.retarget(0, at: 0.05)
+        XCTAssertEqual(h.value(at: 0.05), before, accuracy: 1e-12, "no jump when it turns")
+        XCTAssertFalse(h.isSettled(at: 0.149))
+        XCTAssertTrue(h.isSettled(at: 0.1501))
+        XCTAssertEqual(h.value(at: 0.1501), 0)
+
+        // Turning back late never takes longer than a full slide.
+        var k = Glide(value: 0, up: .smoothstep, down: .smoothstep, duration: 0.2)
+        k.retarget(1, at: 0)
+        k.retarget(0, at: 0.19)
+        XCTAssertFalse(k.isSettled(at: 0.38))
+        XCTAssertTrue(k.isSettled(at: 0.3901))
+
+        // A slide of no length is instant; the same target changes nothing.
+        var instant = Glide(value: 0, up: .smoothstep, down: .smoothstep, duration: 0)
+        instant.retarget(1, at: 5)
+        XCTAssertEqual(instant.value(at: 5), 1)
+        k.retarget(0, at: 0.2)
+        XCTAssertTrue(k.isSettled(at: 0.3901))
+    }
+
+    func testSlideDurationFollowsTheTimeModifier() {
+        XCTAssertEqual(DockMotion.slideDuration(modifier: nil), 0.2, accuracy: 1e-12)
+        XCTAssertEqual(DockMotion.slideDuration(modifier: 1), 0.2, accuracy: 1e-12)
+        XCTAssertEqual(DockMotion.slideDuration(modifier: 0.5), 0.1, accuracy: 1e-12)
+        XCTAssertEqual(DockMotion.slideDuration(modifier: 3), 0.6, accuracy: 1e-12)
+        XCTAssertEqual(DockMotion.slideDuration(modifier: 0), 0)
+        XCTAssertEqual(DockMotion.slideDuration(modifier: -1), 0)
+        XCTAssertEqual(DockMotion.slideDuration(modifier: .nan), 0)
+    }
+
+    func testRevealDelayIsTheUsersOwn() {
+        XCTAssertEqual(DockMotion.revealDelay(userValue: nil), 0.2)
+        XCTAssertEqual(DockMotion.revealDelay(userValue: 0), 0)
+        XCTAssertEqual(DockMotion.revealDelay(userValue: 0.5), 0.5)
+        XCTAssertEqual(DockMotion.revealDelay(userValue: -1), 0)
+    }
+
+    func testReorderSlidesSettleOnASmoothstep() {
+        XCTAssertEqual(DockMotion.settle(10, elapsed: 0, duration: 0.27), 10)
+        XCTAssertEqual(DockMotion.settle(10, elapsed: 0.135, duration: 0.27), 5, accuracy: 1e-9)
+        XCTAssertEqual(DockMotion.settle(-10, elapsed: 0.27, duration: 0.27), 0)
+        XCTAssertEqual(DockMotion.settle(10, elapsed: .infinity, duration: 0.27), 0)
+    }
+
+    func testFanSpringOvershootsAboutATenthAndSettlesBy200ms() {
+        let spring = FanSpring.apple
+        let samples = stride(from: 0.0, through: 0.4, by: 0.001).map { ($0, spring.value(at: $0)) }
+        let peak = samples.max { $0.1 < $1.1 }!
+        XCTAssertEqual(peak.1, 1.10, accuracy: 0.02, "overshoot")
+        XCTAssertEqual(peak.0, 0.12, accuracy: 0.01, "when it peaks")
+        for (t, v) in samples where t >= 0.2 { XCTAssertEqual(v, 1, accuracy: 0.02, "settled at \(t)") }
+        XCTAssertEqual(spring.stiffness, 32.4 * 32.4, accuracy: 1e-9)
+        XCTAssertEqual(spring.damping, 2 * 0.59 * 32.4, accuracy: 1e-9)
+    }
+
+    private func assertReveal(_ decision: EdgeDwell.Decision, at expected: Double, line: UInt = #line) {
+        guard case .revealAt(let t) = decision else { return XCTFail("revealed at once", line: line) }
+        XCTAssertEqual(t, expected, accuracy: 1e-9, line: line)
+    }
+
+    func testPointerHasToRestOnTheEdge() {
+        var dwell = EdgeDwell(delay: 0.2, pushWindow: 0.25)
+        assertReveal(dwell.pointerOnEdge(at: 10, delta: (dx: 0, dy: 0)), at: 10.2)
+        // Checks with no event, and events that don't move it, keep the time.
+        assertReveal(dwell.pointerOnEdge(at: 10.1, delta: nil), at: 10.2)
+        assertReveal(dwell.pointerOnEdge(at: 10.15, delta: (dx: 0, dy: 0)), at: 10.2)
+        // Moving along the edge starts the wait again, as on Apple's Dock.
+        assertReveal(dwell.pointerOnEdge(at: 10.15, delta: (dx: 13, dy: 0)), at: 10.35)
+        assertReveal(dwell.pointerOnEdge(at: 10.22, delta: (dx: -13, dy: 1)), at: 10.42)
+        dwell.reset()
+        assertReveal(dwell.pointerOnEdge(at: 20, delta: nil), at: 20.2)
+    }
+
+    func testPushingIntoTheEdgeRevealsAtOnce() {
+        var dwell = EdgeDwell(delay: 0.2, pushWindow: 0.25)
+        assertReveal(dwell.pointerOnEdge(at: 10, delta: (dx: 0, dy: 4)), at: 10.2)
+        XCTAssertEqual(dwell.pointerOnEdge(at: 10.05, delta: (dx: 1, dy: 6)), .revealNow)
+
+        // Too far apart, it's not a push.
+        var slow = EdgeDwell(delay: 0.2, pushWindow: 0.25)
+        _ = slow.pointerOnEdge(at: 10, delta: (dx: 0, dy: 4))
+        assertReveal(slow.pointerOnEdge(at: 10.3, delta: (dx: 0, dy: 4)), at: 10.2)
+
+        // Moving mostly along the edge isn't a push, even with some downward movement.
+        var along = EdgeDwell(delay: 0.2, pushWindow: 0.25)
+        _ = along.pointerOnEdge(at: 10, delta: (dx: 8, dy: 3))
+        assertReveal(along.pointerOnEdge(at: 10.02, delta: (dx: 8, dy: 3)), at: 10.22)
+    }
+}
+
+final class AppleDockTimingTests: XCTestCase {
+    private var url: URL!
+    override func setUp() {
+        url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+    }
+    override func tearDown() { try? FileManager.default.removeItem(at: url) }
+
+    func testUsersDelayComesFromTheBackupWhileParked() {
+        let prefs = FakePrefs()
+        prefs.values["autohide-delay"] = NSNumber(value: 0.5)
+        let m = AppleDockManager(prefs: prefs, backupURL: url, useWatchdog: false) {}
+        XCTAssertEqual(m.usersAutohideDelay, 0.5, "not parked: the live value")
+        m.hide()
+        XCTAssertEqual((prefs.values["autohide-delay"] as? NSNumber)?.doubleValue, AppleDockManager.parkedDelay)
+        XCTAssertEqual(m.usersAutohideDelay, 0.5, "parked: the user's value from before")
+    }
+
+    func testUnsetDelayStaysUnsetWhileParked() {
+        let prefs = FakePrefs()
+        let m = AppleDockManager(prefs: prefs, backupURL: url, useWatchdog: false) {}
+        m.hide()
+        XCTAssertNil(m.usersAutohideDelay)
+        // A parked delay left over from a lost session isn't the user's.
+        try? FileManager.default.removeItem(at: url)
+        XCTAssertNil(m.usersAutohideDelay)
+    }
+
+    func testTimeModifierIsReadLive() {
+        let prefs = FakePrefs()
+        let m = AppleDockManager(prefs: prefs, backupURL: url, useWatchdog: false) {}
+        XCTAssertNil(m.usersTimeModifier)
+        m.hide()
+        prefs.values["autohide-time-modifier"] = NSNumber(value: 0.5)
+        XCTAssertEqual(m.usersTimeModifier, 0.5)
+    }
+
+    func testUsersNoBouncingComesFromTheBackupWhileParked() {
+        let prefs = FakePrefs()
+        let m = AppleDockManager(prefs: prefs, backupURL: url, useWatchdog: false) {}
+        XCTAssertFalse(m.usersNoBouncing, "unset: icons bounce")
+        m.hide()
+        XCTAssertEqual((prefs.values["no-bouncing"] as? NSNumber)?.boolValue, true, "parking turns Apple's bouncing off")
+        XCTAssertFalse(m.usersNoBouncing, "parked: the user's (unset) value, not ours")
+        // A parked value left over from a lost session isn't the user's either.
+        try? FileManager.default.removeItem(at: url)
+        XCTAssertFalse(m.usersNoBouncing)
+    }
+
+    func testUsersNoBouncingIsKeptWhileParked() {
+        let prefs = FakePrefs()
+        prefs.values["no-bouncing"] = NSNumber(value: true)
+        let m = AppleDockManager(prefs: prefs, backupURL: url, useWatchdog: false) {}
+        XCTAssertTrue(m.usersNoBouncing, "not parked: the live value")
+        m.hide()
+        XCTAssertTrue(m.usersNoBouncing, "parked: the user's value from before")
+    }
+}
+
+/// Apple's attention bounce, against frames recorded on macOS 27.0.1 (58 pt icons).
+final class AttentionBounceTests: XCTestCase {
+    private let icon = 58.0
+
+    /// Seconds into the group, and how many pixels the icon stood above its place (Dock shown).
+    private let shown: [(Double, Double)] = [
+        (0.051, 21), (0.101, 41), (0.151, 52), (0.201, 61), (0.268, 63), (0.326, 58), (0.384, 44),
+        (0.443, 26), (0.484, 7), (0.534, 11), (0.601, 26), (0.676, 31), (0.743, 24), (0.793, 11),
+        (0.851, 6), (0.909, 15), (0.951, 15), (1.001, 10), (1.034, 1), (1.20, 0), (1.80, 0),
+    ]
+    /// Dock hidden: how many pixels of the icon showed above the screen's edge.
+    private let hidden: [(Double, Double)] = [
+        (0.038, 5), (0.071, 25), (0.113, 42), (0.154, 58), (0.196, 64), (0.238, 69), (0.288, 67),
+        (0.329, 61), (0.371, 49), (0.413, 31), (0.454, 11), (0.479, 0), (0.563, 9), (0.604, 20),
+        (0.663, 25), (0.721, 19), (0.763, 10), (0.796, 0), (0.921, 3), (0.971, 0),
+    ]
+
+    private func rms(_ errors: [Double]) -> Double { (errors.map { $0 * $0 }.reduce(0, +) / Double(errors.count)).squareRoot() }
+
+    func testHopsFitApplesDock() {
+        XCTAssertLessThan(rms(shown.map { icon * AttentionBounce.height(at: $0.0) - $0.1 }), 1.5)
+    }
+
+    func testHiddenHopsComeOutOfTheEdgeLikeApplesDock() {
+        let depth = icon * AttentionBounce.hiddenDepth
+        XCTAssertLessThan(rms(hidden.map { max(0, icon * AttentionBounce.height(at: $0.0, hidden: true) - depth) - $0.1 }), 1.5)
+    }
+
+    func testGroupShape() {
+        XCTAssertEqual(AttentionBounce.groupDuration, 1.05, accuracy: 1e-9)
+        XCTAssertLessThan(AttentionBounce.groupDuration, AttentionBounce.period)
+        for (peak, h) in [(0.25, 1.07), (0.665, 0.53), (0.94, 0.27)] {
+            XCTAssertEqual(AttentionBounce.height(at: peak), h, accuracy: 1e-9)
+            XCTAssertEqual(AttentionBounce.height(at: peak, hidden: true), h * 1.4, accuracy: 1e-9)
+        }
+        for landing in [0.0, 0.5, 0.83, 1.05, 1.5, -1] { XCTAssertEqual(AttentionBounce.height(at: landing), 0, accuracy: 1e-9) }
+    }
+
+    func testKeyframesFollowTheHops() {
+        for hidden in [false, true] {
+            let k = AttentionBounce.keyframes(hidden: hidden)
+            XCTAssertEqual(k.times.count, k.heights.count)
+            XCTAssertEqual(k.times.first, 0)
+            XCTAssertEqual(k.times.last, 1)
+            XCTAssertEqual(k.heights.first, 0)
+            XCTAssertEqual(k.heights.last, 0)
+            XCTAssertTrue(zip(k.times, k.times.dropFirst()).allSatisfy { $0 < $1 })
+            // Linear between keyframes, the hops stay within 0.2% of the icon's height of the parabolas.
+            for i in 0..<(k.times.count - 1) {
+                let t = (k.times[i] + k.times[i + 1]) / 2 * AttentionBounce.groupDuration
+                let drawn = (k.heights[i] + k.heights[i + 1]) / 2
+                XCTAssertEqual(drawn, AttentionBounce.height(at: t, hidden: hidden), accuracy: 0.002)
+            }
+        }
+    }
+}

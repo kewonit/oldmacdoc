@@ -38,6 +38,8 @@ final class DockMenuController {
     private var rowsChangedAt: TimeInterval?
     private var monitors: [Any] = []
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    /// Menus that were closed and are still fading out.
+    private var fading: [CalloutPanel] = []
 
     private final class Level {
         let panel: CalloutPanel
@@ -72,6 +74,9 @@ final class DockMenuController {
     func open(_ items: [DockMenuItem], anchorX: CGFloat, anchorTop: CGFloat, screen: NSScreen, style: MenuStyle,
               tracking: Bool, alignment: Callout.Alignment = .leading) {
         close(notify: false)
+        // A menu still fading out goes at once, so the new one is the only one up.
+        fading.forEach { $0.orderOut(nil) }
+        fading.removeAll()
         guard !items.isEmpty else { return }
         self.style = style
         self.anchorX = anchorX
@@ -150,11 +155,34 @@ final class DockMenuController {
         let root = levels.first?.rowsView
         for level in levels.reversed() {
             level.panel.onResignKey = nil
-            level.panel.orderOut(nil)
+            fadeOut(level.panel)
         }
         levels.removeAll()
         if let root { NSAccessibility.post(element: root, notification: NSAccessibility.Notification(rawValue: "AXMenuClosed")) }
         if notify { onClose?() }
+    }
+
+    /// Like Apple's Dock menus, a closed menu fades out rather than vanishing (it appeared whole, at once).
+    private func fadeOut(_ panel: CalloutPanel) {
+        panel.onKey = nil
+        panel.onFlags = nil
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            panel.orderOut(nil)
+            return
+        }
+        panel.ignoresMouseEvents = true
+        fading.append(panel)
+        let curve = DockMotion.menuFadeCurve
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = DockMotion.menuFadeDuration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: Float(curve.x1), Float(curve.y1),
+                                                           Float(curve.x2), Float(curve.y2))
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self, weak panel] in
+            guard let panel else { return }
+            panel.orderOut(nil)
+            self?.fading.removeAll { $0 === panel }
+        })
     }
 
     private func wire(_ level: Level) {

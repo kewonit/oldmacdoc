@@ -54,9 +54,16 @@ final class DockWindowController {
     #endif
     private var revealWork: DispatchWorkItem?
     private var hideWork: DispatchWorkItem?
-    /// When a mouse event last found the pointer on the bottom edge (system uptime), to tell a push
-    /// into the edge from a pointer resting on it.
-    private var lastEdgeEvent: TimeInterval = 0
+    /// When the pointer on the bottom edge brings the hidden dock up: after resting there, as Apple's,
+    /// or at once when pushed on into the edge.
+    private var edgeDwell = EdgeDwell(delay: DockMotion.defaultRevealDelay, pushWindow: AutoHide.pushWindow)
+    /// When the pending reveal is due (system uptime).
+    private var revealDue: TimeInterval?
+    /// How long the pointer rests on the edge before the dock comes up: the user's own `autohide-delay`.
+    var revealDelay: TimeInterval {
+        get { edgeDwell.delay }
+        set { edgeDwell.delay = newValue }
+    }
     /// The dock magnifies at the middle of the shelf, whatever the real pointer does (while the
     /// Magnification slider is being dragged).
     private var demoMagnifying = false
@@ -127,11 +134,11 @@ final class DockWindowController {
 
         // Mouse-moved monitors need no permission (only key monitoring does). The global one is how
         // we notice the pointer while the panel lets clicks through.
-        let handler: (NSEvent) -> Void = { [weak self] _ in
+        let handler: (NSEvent) -> Void = { [weak self] event in
             // OldMacDoc is never the active app, so its menus and stacks don't get mouse-moved events of their own:
             // the pointer reaches them from these monitors, as it reaches the dock.
             self?.view.popoverPointerMoved(NSEvent.mouseLocation)
-            self?.handleMouse(fromEvent: true)
+            self?.handleMouse(event: event)
         }
         if let m = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged], handler: handler) {
             monitors.append(m)
@@ -227,8 +234,8 @@ final class DockWindowController {
 
     // MARK: Pointer, magnification and auto-hide
 
-    /// `fromEvent` is true when a mouse event (rather than a state change) prompted the call.
-    private func handleMouse(fromEvent: Bool = false) {
+    /// `event` is the mouse event that prompted the call, nil for a state change.
+    private func handleMouse(event: NSEvent? = nil) {
         #if DEBUG
         if debugHold { return }
         #endif
@@ -242,33 +249,39 @@ final class DockWindowController {
             let corner = AutoHide.cornerMargin
             let atEdge = p.y <= screen.frame.minY + 2 && p.x >= screen.frame.minX + corner && p.x <= screen.frame.maxX - corner
             if atEdge, x >= view.shelfRect.minX - 40, x <= view.shelfRect.maxX + 40, Date() >= revealBlockedUntil {
-                // Pushing on into the edge (the mouse keeps moving with the pointer pinned there) or
-                // dragging something to the dock reveals it at once; a pointer that just stops on the
-                // edge has to rest there for a moment, so clicks at the bottom of a window don't summon it.
+                // As on Apple's, a pointer on the edge has to rest there for a moment (moving along it
+                // starts the wait again), so clicks at the bottom of a window don't summon the dock.
+                // Pushing on into the edge (the mouse keeps moving down with the pointer pinned there)
+                // or dragging something to the dock brings it up at once.
                 let now = ProcessInfo.processInfo.systemUptime
-                let pushing = fromEvent && now - lastEdgeEvent < AutoHide.pushWindow
-                if fromEvent { lastEdgeEvent = now }
+                let decision = edgeDwell.pointerOnEdge(at: now, delta: event.map { (dx: Double($0.deltaX), dy: Double($0.deltaY)) })
                 let dragging = NSEvent.pressedMouseButtons & 1 != 0
-                if dragging || pushing {
-                    revealWork?.cancel()
-                    revealWork = nil
+                guard !dragging, case .revealAt(let due) = decision else {
+                    cancelReveal()
                     if !systemDockInTheWay { setRevealed(true) }
                     return
                 }
-                if revealWork == nil {
+                if revealWork == nil || revealDue != due {
+                    revealWork?.cancel()
                     let work = DispatchWorkItem { [weak self] in
                         self?.revealWork = nil
+                        self?.revealDue = nil
                         // Never bring ours up next to Apple's (Mission Control draws Apple's Dock).
                         guard let self, !self.systemDockInTheWay else { return }
                         self.setRevealed(true)
                     }
                     revealWork = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + AutoHide.revealDelay, execute: work)
+                    revealDue = due
+                    // A timer with no slack: GCD may run a 0.2 s wait up to 20 ms late. A wait called off
+                    // (the pointer moved on or left) cancels the work; its timer then does nothing.
+                    let timer = Timer(timeInterval: max(0, due - now), repeats: false) { _ in
+                        if !work.isCancelled { work.perform() }
+                    }
+                    timer.tolerance = 0
+                    RunLoop.main.add(timer, forMode: .common)
                 }
             } else {
-                revealWork?.cancel()
-                revealWork = nil
-                lastEdgeEvent = 0
+                cancelReveal()
             }
             return
         }
@@ -320,12 +333,18 @@ final class DockWindowController {
         }
     }
 
+    /// Forgets any reveal on its way, and the pointer's time on the edge.
+    private func cancelReveal() {
+        revealWork?.cancel()
+        revealWork = nil
+        revealDue = nil
+        edgeDwell.reset()
+    }
+
     private func setRevealed(_ show: Bool) {
         guard show != revealed else { return }
         revealed = show
-        revealWork?.cancel()
-        revealWork = nil
-        lastEdgeEvent = 0
+        cancelReveal()
         if !show {
             view.closeMenu()
             panel.ignoresMouseEvents = true
@@ -360,8 +379,7 @@ final class DockWindowController {
         inMissionControl = false
         view.setSteppedAside(showing)
         if showing {
-            revealWork?.cancel()
-            revealWork = nil
+            cancelReveal()
             panel.ignoresMouseEvents = true
         } else {
             reevaluate()

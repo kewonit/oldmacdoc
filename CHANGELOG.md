@@ -6,6 +6,11 @@
 - **All of an app's windows.** Windows on other desktops are listed too, in Apple's order and with its marks, including • for unsaved changes.
 - **Nothing Apple adds is left out.** Rows such as Show Recents appear where Apple puts them.
 - The menu opens at once and fills in a moment later. Apple's hidden Dock can flash its own menu at the edge of the screen while it's read. To stop that, turn App items in menus off in the settings panel.
+- **Moves like Apple's Dock.** Every motion now runs on the timing and curves of Apple's Dock, measured frame by frame on macOS 27: the slide up and down, magnification, icons making room and closing up, the launch bounce, menus closing, and stacks opening and closing.
+- **Hide automatically feels like Apple's.** The dock comes up once the pointer has rested on the screen's edge for 0.2 s, or for your own `autohide-delay`. It slides in 0.2 s, or at your own `autohide-time-modifier`, and goes as soon as the pointer leaves. Pushing into the edge still brings it up at once.
+- **Icons bounce for attention.** When an app needs you, like a download finishing in the background, its icon bounces just as in Apple's Dock: once for a notice, and every two seconds for something urgent until you switch to it. With the dock hidden, the icon comes up out of the screen's edge. If you'd turned bouncing off for Apple's Dock, ours stays still too.
+- **Launching apps bounce until they're open.** A slow app keeps bouncing until it has finished opening, instead of stopping after one hop.
+- Menus fade as they close. Fans spring out of their folder and fold back into it, and Grids zoom from the folder and back.
 
 ## 1.2.6
 

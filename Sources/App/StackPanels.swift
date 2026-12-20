@@ -9,6 +9,8 @@ final class StackController {
     weak var passThroughWindow: NSWindow?
     private(set) var isOpen = false
     private var panel: CalloutPanel?
+    /// A stack that was closed and is still going back into its tile.
+    private var closingPanel: CalloutPanel?
     private var monitors: [Any] = []
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     /// While an item is being dragged out, closing waits until the drag ends.
@@ -57,6 +59,51 @@ final class StackController {
         layoutGrid(panel: panel, chrome: chrome, content: content, anchor: anchor, screen: screen, style: style)
         present(panel)
         panel.makeFirstResponder(content.grid)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { zoom(panel, opening: true) }
+    }
+
+    /// The Grid zooms up out of its tile while fading in, as Apple's does, and back into it as it closes.
+    /// The window's shadow can't follow the zoom, so it's off until the Grid is fully open.
+    private func zoom(_ panel: CalloutPanel, opening: Bool, completion: (() -> Void)? = nil) {
+        guard let view = panel.contentView, let layer = view.layer else {
+            completion?()
+            return
+        }
+        // About the callout's pointer, which stands over the tile.
+        let tip = CGPoint(x: (view as? CalloutChromeView)?.pointerX ?? view.bounds.midX, y: 0)
+        let pivot = CGPoint(x: layer.anchorPoint.x * layer.bounds.width, y: layer.anchorPoint.y * layer.bounds.height)
+        let s = DockMotion.gridZoomFrom
+        let small = CATransform3DConcat(CATransform3DMakeScale(s, s, 1),
+                                        CATransform3DMakeTranslation((1 - s) * (tip.x - pivot.x), (1 - s) * (tip.y - pivot.y), 0))
+        panel.hasShadow = false
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak panel] in
+            if opening, let panel {
+                panel.hasShadow = true
+                panel.invalidateShadow()
+            }
+            completion?()
+        }
+        let scale = CABasicAnimation(keyPath: "transform")
+        let fade = CABasicAnimation(keyPath: "opacity")
+        if opening {
+            scale.fromValue = NSValue(caTransform3D: small)
+            fade.fromValue = 0
+        } else {
+            scale.toValue = NSValue(caTransform3D: small)
+            fade.toValue = 0
+        }
+        for a in [scale, fade] {
+            a.duration = opening ? DockMotion.gridOpenDuration : DockMotion.gridCloseDuration
+            a.timingFunction = CAMediaTimingFunction(name: opening ? .easeOut : .easeIn)
+            if !opening {
+                a.fillMode = .forwards
+                a.isRemovedOnCompletion = false
+            }
+        }
+        layer.add(scale, forKey: "zoom")
+        layer.add(fade, forKey: "fade")
+        CATransaction.commit()
     }
 
     private func layoutGrid(panel: CalloutPanel, chrome: CalloutChromeView, content: GridContent, anchor: NSPoint, screen: NSScreen,
@@ -75,6 +122,9 @@ final class StackController {
     // MARK: Opening and closing
 
     private func present(_ panel: CalloutPanel) {
+        // One still going back into its tile goes at once.
+        closingPanel?.orderOut(nil)
+        closingPanel = nil
         self.panel = panel
         isOpen = true
         panel.onKey = { [weak self] event in self?.key(event) ?? false }
@@ -106,9 +156,29 @@ final class StackController {
         isOpen = false
         removeMonitors()
         panel?.onResignKey = nil
-        panel?.orderOut(nil)
+        if let panel { dismiss(panel) }
         panel = nil
         if notify { onClose?() }
+    }
+
+    /// The stack goes back into its tile, as Apple's do, then its panel goes. Clicks pass through it
+    /// meanwhile, and nothing waits for it.
+    private func dismiss(_ panel: CalloutPanel) {
+        panel.onKey = nil
+        panel.ignoresMouseEvents = true
+        closingPanel?.orderOut(nil)
+        closingPanel = panel
+        let done = { [weak self, weak panel] in
+            panel?.orderOut(nil)
+            if let self, self.closingPanel === panel { self.closingPanel = nil }
+        }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || !panel.isVisible {
+            done()
+        } else if let fan = panel.contentView as? FanView {
+            fan.animateOut(completion: done)
+        } else {
+            zoom(panel, opening: false, completion: done)
+        }
     }
 
     fileprivate func dragEnded() {
@@ -302,30 +372,70 @@ private final class FanView: NSView {
         CATransaction.commit()
     }
 
-    /// Items spring out of the tile along the curve (or fade in with Reduce Motion).
+    /// Where the tile's top centre is in this view's coordinates: items come out of it and go back in.
+    private var tilePoint: CGPoint { CGPoint(x: -originOffset.x, y: -originOffset.y) }
+
+    /// Items spring out of the tile along the curve, a little past their places and back, as Apple's
+    /// do; their labels fade in once they're out. With Reduce Motion, everything fades in.
     func animateIn() {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let start = CGPoint(x: -originOffset.x, y: -originOffset.y)
-        for (i, slot) in slots.enumerated() {
-            for l in [slot.icon, slot.pill] {
-                if reduce {
+        let spring = FanSpring.apple
+        for slot in slots {
+            if reduce {
+                for l in [slot.icon, slot.pill] {
                     let fade = CABasicAnimation(keyPath: "opacity")
                     fade.fromValue = 0
                     fade.duration = 0.15
                     l.add(fade, forKey: "in")
-                } else {
-                    let move = CABasicAnimation(keyPath: "position")
-                    move.fromValue = NSValue(point: start)
-                    move.duration = 0.18 + Double(i) * 0.012
-                    move.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    let grow = CABasicAnimation(keyPath: "transform.scale")
-                    grow.fromValue = 0.3
-                    grow.duration = move.duration
-                    l.add(move, forKey: "in")
-                    l.add(grow, forKey: "grow")
                 }
+                continue
+            }
+            for (keyPath, from) in [("position", NSValue(point: tilePoint)), ("transform.scale", NSNumber(value: 0.3))] {
+                let a = CASpringAnimation(keyPath: keyPath)
+                a.fromValue = from
+                a.mass = spring.mass
+                a.stiffness = spring.stiffness
+                a.damping = spring.damping
+                a.duration = a.settlingDuration
+                slot.icon.add(a, forKey: keyPath == "position" ? "in" : "grow")
+            }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.beginTime = slot.pill.convertTime(CACurrentMediaTime(), from: nil) + DockMotion.fanLabelDelay
+            fade.duration = DockMotion.fanLabelFade
+            fade.fillMode = .backwards
+            slot.pill.add(fade, forKey: "in")
+        }
+    }
+
+    /// Items fall back into the tile, shrinking and fading, as Apple's do when the Fan closes.
+    func animateOut(completion: @escaping () -> Void) {
+        CATransaction.begin()
+        CATransaction.setCompletionBlock(completion)
+        for slot in slots {
+            // From where they are drawn now, even if they're still springing out.
+            let icon = slot.icon.presentation() ?? slot.icon
+            let froms: [(CALayer, String, Any?, Any)] = [
+                (slot.icon, "position", NSValue(point: icon.position), NSValue(point: tilePoint)),
+                (slot.icon, "transform.scale", icon.value(forKeyPath: "transform.scale"), NSNumber(value: 0.3)),
+                (slot.icon, "opacity", NSNumber(value: icon.opacity), NSNumber(value: 0)),
+                (slot.pill, "opacity", NSNumber(value: (slot.pill.presentation() ?? slot.pill).opacity), NSNumber(value: 0)),
+            ]
+            slot.icon.removeAllAnimations()
+            slot.pill.removeAllAnimations()
+            for (layer, keyPath, from, to) in froms {
+                let a = CABasicAnimation(keyPath: keyPath)
+                a.fromValue = from
+                a.toValue = to
+                a.duration = DockMotion.fanCloseDuration
+                a.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                a.fillMode = .forwards
+                a.isRemovedOnCompletion = false
+                layer.add(a, forKey: "out-" + keyPath)
             }
         }
+        CATransaction.commit()
     }
 
     private func slot(at p: NSPoint) -> Int? {

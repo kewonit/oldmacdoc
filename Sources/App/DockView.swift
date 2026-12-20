@@ -75,10 +75,21 @@ final class DockView: NSView, NSDraggingSource {
         var launchPID: pid_t?
         /// Which launch the bounce belongs to, so an earlier launch's timeout can't end a later one.
         var launchToken = 0
+        /// The process whose request for attention the tile is bouncing for (see `attentionGroup`).
+        var attentionPID: pid_t?
+        var wantsAttention: Bool { attentionPID != nil }
+        /// The running group of attention hops (0 when none), when it started, and whether it was
+        /// drawn for a hidden dock.
+        var attentionToken = 0
+        var attentionStart: CFTimeInterval = 0
+        var attentionHidden = false
         var indicatorKey = ""
-        /// What's left of a slide to a new place after a reorder, eased to 0.
+        /// What's left of a slide to a new place after a reorder, eased to 0 on a smoothstep that
+        /// started at `slideStart` from `slideFrom`.
         var offset: CGFloat = 0
         var sizeOffset: CGFloat = 0
+        var slideFrom = CGSize.zero
+        var slideStart: CFTimeInterval = 0
         /// How much of its place the tile takes (0...1). Arriving apps grow in from 0; leaving ones
         /// shrink to 0 and are then removed, while their neighbours slide along, as on the original.
         var presence: CGFloat = 1
@@ -123,16 +134,23 @@ final class DockView: NSView, NSDraggingSource {
     private var hoverPoint: NSPoint?
     /// Where the magnification bump is centred; kept while it deflates after the pointer leaves.
     private var pointerX: CGFloat = 0
-    /// 0 at rest, 1 fully magnified; eased toward its target by the display link.
+    /// 0 at rest, 1 fully magnified; moved toward its target by the display link, on a smoothstep as
+    /// Apple's grows and shrinks.
     private var magnify: CGFloat = 0
+    private var magnifyGlide = Glide(value: 0, up: .smoothstep, down: .smoothstep, duration: DockMotion.magnifyDuration)
     private var link: CADisplayLink?
     private var lastFrame: CFTimeInterval = 0
 
-    /// Auto-hide slide: 0 = shown, 1 = hidden. It moves at a constant rate toward its target on the
-    /// display link and the offset follows a quadratic curve, so hiding accelerates away, showing
-    /// settles into place, and reversing mid-slide continues from where it is.
+    /// Auto-hide slide: 0 = shown, 1 = hidden (the share of the dock below the screen's edge). It
+    /// follows Apple's curves for each direction, and reversing mid-slide turns back from where it is.
     private var hideProgress: CGFloat = 0
     private var hideTarget: CGFloat = 0
+    private var hideGlide = Glide(value: 0, up: DockMotion.hideCurve, down: DockMotion.showCurve, duration: DockMotion.slideBase)
+    /// How long a slide takes: Apple's, for the user's `autohide-time-modifier`.
+    var slideDuration: TimeInterval {
+        get { hideGlide.duration }
+        set { hideGlide.duration = newValue }
+    }
     private var slideOffset: CGFloat = 0
     /// Whether the dock is shown or on its way to being shown.
     var isShown: Bool { hideTarget == 0 && asideTarget == 0 }
@@ -189,6 +207,12 @@ final class DockView: NSView, NSDraggingSource {
     /// Opens the settings panel (the separator's Dock Settings…).
     var openSettings: (() -> Void)?
     private var launching: Set<String> = []
+    /// Apps that want attention, by process id, kept for tiles that don't exist yet.
+    private var attentionPIDs: Set<pid_t> = []
+    private var attentionCount = 0
+    /// Whether icons bounce when their apps ask for attention. Off when the user has turned on Apple's
+    /// `no-bouncing`, as it is for Apple's Dock.
+    var attentionBounces = true
     private var launchCount = 0
     private var workspaceObservers: [NSObjectProtocol] = []
     private var holdWork: DispatchWorkItem?
@@ -228,8 +252,11 @@ final class DockView: NSView, NSDraggingSource {
         return max(16, ((bounds.width * 0.94 - Self.spacing * count) / (count + Self.gapFactor)).rounded(.down))
     }
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    /// How far the dock slides to get completely off screen (resting icons, their shadows and glow).
-    private var slideDistance: CGFloat { (standY + tileSize * 1.1 + 12).rounded() }
+    /// How far a slide travels: up to the top of the resting icons' artwork, as on Apple's, so the dock
+    /// comes into view as soon as it starts and is just out of view as it ends.
+    private var slideDistance: CGFloat { (standY + tileSize * IconNormalizer.targetFill).rounded(.up) }
+    /// Where the dock waits once hidden: lower still, so shadows, glow and a bouncing icon can't show.
+    private var hiddenDistance: CGFloat { (standY + tileSize * (1 + LaunchBounce.heightRatio) + 12).rounded() }
     /// The top of the resting (unmagnified) icons, above the bottom of the screen.
     var restingTop: CGFloat { standY + tileSize + 4 }
     private var reportedRestingTop: CGFloat = -1
@@ -431,10 +458,12 @@ final class DockView: NSView, NSDraggingSource {
             if existing == nil, animate { t.presence = 0 }
             t.presenceTarget = 1
             if let old = existing?.item, item.isRunning, !old.isRunning {
-                // Relaunched: pick up icon changes from app updates, stop any launch bounce.
+                // Relaunched: pick up icon changes from app updates, stop any launch bounce. An app
+                // listed as running may still be opening: then it bounces on, as in Apple's Dock,
+                // until it has finished (see `launchEnded`).
                 t.requested = nil
                 icons.forget(appURL: item.url)
-                stopBounce(item.id)
+                if model.runningApplication(for: item)?.isFinishedLaunching ?? true { stopBounce(item.id) }
             }
             if item.id == menuTileID, let old = existing?.item, old.isRunning != item.isRunning {
                 // Its menu was for an app that has since opened or quit.
@@ -473,6 +502,7 @@ final class DockView: NSView, NSDraggingSource {
         updateStackWatchers()
         refreshIcons(force: false)
         layoutTiles(animated: window != nil)
+        if !attentionPIDs.isEmpty { applyAttention() }
     }
 
     private func removeTile(_ id: String) {
@@ -636,8 +666,14 @@ final class DockView: NSView, NSDraggingSource {
             let target = row.slots[i]
             guard let t = tiles[id] else { shown.append(target); continue }
             if slide && t.placed {
-                t.offset = t.frame.midX - target.center
-                t.sizeOffset = t.frame.width - target.size
+                let offset = t.frame.midX - target.center, sizeOffset = t.frame.width - target.size
+                // A slide already heading there keeps going; a new place starts a new one from here.
+                if abs(offset - t.offset) > 0.5 || abs(sizeOffset - t.sizeOffset) > 0.5 {
+                    t.offset = offset
+                    t.sizeOffset = sizeOffset
+                    t.slideFrom = CGSize(width: offset, height: sizeOffset)
+                    t.slideStart = CACurrentMediaTime()
+                }
             }
             shown.append(RowLayout.Slot(center: target.center + t.offset, size: max(1, target.size + t.sizeOffset)))
         }
@@ -654,8 +690,8 @@ final class DockView: NSView, NSDraggingSource {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // Slide (quadratic: hiding accelerates away, showing settles in); under Reduce Motion, fade.
-        let offset = reduceMotion ? (hideProgress >= 1 ? slideDistance : 0) : (slideDistance * hideProgress * hideProgress).rounded()
+        // Slide (on Apple's curves, already in `hideProgress`); under Reduce Motion, fade.
+        let offset = hideProgress >= 1 ? hiddenDistance : reduceMotion ? 0 : (slideDistance * hideProgress).rounded()
         let opacity = Float(reduceMotion ? 1 - hideProgress : 1) * Float(1 - asideProgress)
         if offset != slideOffset || root.sublayerTransform.m42 != -offset {
             slideOffset = offset
@@ -763,9 +799,10 @@ final class DockView: NSView, NSDraggingSource {
         let dt = lastFrame == 0 ? link.targetTimestamp - link.timestamp : min(max(now - lastFrame, 0), 1.0 / 20)
         lastFrame = now
         let instant = reduceMotion
-        // Magnification eases in and out over ~0.18 s; tracking inside the dock is direct.
+        // Magnification grows and shrinks on a smoothstep, as Apple's; tracking inside the dock is direct.
         let target: CGFloat = pointerTarget == nil ? 0 : 1
-        magnify = instant ? target : Self.approach(magnify, target, dt: dt, tau: AutoHide.magnifyTau)
+        if instant { magnifyGlide.set(Double(target)) } else { magnifyGlide.retarget(Double(target), at: link.timestamp) }
+        magnify = CGFloat(magnifyGlide.value(at: now))
         var settled = magnify == target
         if asideProgress != asideTarget {
             let out = asideTarget > asideProgress
@@ -774,23 +811,27 @@ final class DockView: NSView, NSDraggingSource {
             if asideProgress != asideTarget { settled = false }
         }
         if hideProgress != hideTarget {
-            let hiding = hideTarget > hideProgress
-            let duration = instant ? AutoHide.fadeDuration : (hiding ? AutoHide.hideDuration : AutoHide.showDuration)
-            let step = CGFloat(dt / duration)
-            hideProgress = hiding ? min(hideTarget, hideProgress + step) : max(hideTarget, hideProgress - step)
+            if instant {
+                // Reduce Motion: a short fade.
+                let step = CGFloat(dt / AutoHide.fadeDuration)
+                hideProgress = hideTarget > hideProgress ? min(hideTarget, hideProgress + step) : max(hideTarget, hideProgress - step)
+            } else {
+                hideProgress = CGFloat(hideGlide.value(at: now))
+            }
             if hideProgress != hideTarget { settled = false }
         }
-        // Reorder slides settle in ~0.15 s.
-        let decay = instant ? 0 : CGFloat(exp(-dt / AutoHide.slideTau))
+        // Icons slide to new places on a smoothstep.
         for t in tiles.values where t.offset != 0 || t.sizeOffset != 0 {
-            t.offset = abs(t.offset * decay) < 0.25 ? 0 : t.offset * decay
-            t.sizeOffset = abs(t.sizeOffset * decay) < 0.25 ? 0 : t.sizeOffset * decay
+            let elapsed = instant ? .infinity : now - t.slideStart
+            t.offset = CGFloat(DockMotion.settle(Double(t.slideFrom.width), elapsed: elapsed, duration: DockMotion.reorderDuration))
+            t.sizeOffset = CGFloat(DockMotion.settle(Double(t.slideFrom.height), elapsed: elapsed, duration: DockMotion.reorderDuration))
             if t.offset != 0 || t.sizeOffset != 0 { settled = false }
         }
         // Arriving tiles grow in and leaving ones shrink away; those gone are then removed.
-        let grow = instant ? 1 : CGFloat(dt / AutoHide.arriveDuration)
         for t in tiles.values where t.presence != t.presenceTarget {
-            t.presence = t.presence < t.presenceTarget ? min(t.presenceTarget, t.presence + grow) : max(t.presenceTarget, t.presence - grow)
+            let arriving = t.presence < t.presenceTarget
+            let grow = instant ? 1 : CGFloat(dt / (arriving ? DockMotion.arriveDuration : DockMotion.leaveDuration))
+            t.presence = arriving ? min(t.presenceTarget, t.presence + grow) : max(t.presenceTarget, t.presence - grow)
             if t.presence != t.presenceTarget { settled = false }
         }
         for (id, t) in tiles where t.leaving && t.presence == 0 { removeTile(id) }
@@ -801,17 +842,29 @@ final class DockView: NSView, NSDraggingSource {
         }
     }
 
-    private static func approach(_ value: CGFloat, _ target: CGFloat, dt: CFTimeInterval, tau: CFTimeInterval) -> CGFloat {
-        let next = target + (value - target) * CGFloat(exp(-dt / tau))
-        return abs(next - target) < 0.002 ? target : next
-    }
-
     /// Slides the dock in or out (auto-hide). Can be called mid-slide; it reverses smoothly.
     func setShown(_ shown: Bool, animated: Bool = true) {
         let target: CGFloat = shown ? 0 : 1
         guard target != hideTarget || hideProgress != target else { return }
         hideTarget = target
-        if !shown { pointerMoved(nil) }
+        if !shown {
+            pointerMoved(nil)
+            // The label goes as the dock does, rather than lingering over it.
+            labelFade?.cancel()
+            labelFade = nil
+            hideLabel(linger: false)
+        }
+        if shown {
+            // A group drawn for the hidden dock carries on at the shown dock's heights.
+            for t in tiles.values where t.attentionHidden && t.icon.animation(forKey: "attention") != nil {
+                addAttentionHops(t, hidden: false)
+            }
+        }
+        if animated && window != nil && !reduceMotion {
+            hideGlide.retarget(Double(target), at: CACurrentMediaTime())
+        } else {
+            hideGlide.set(Double(target))
+        }
         if animated && window != nil {
             requestFrame()
         } else {
@@ -887,7 +940,9 @@ final class DockView: NSView, NSDraggingSource {
         // Icons grow up from their base and never cover the front line.
         let f = CGRect(x: slot.minX, y: standY - s * IconNormalizer.bottomMargin, width: s, height: s)
         t.frame = f
-        let visible: Float = id == dragID ? 0 : 1
+        // Arriving and leaving icons fade in and out as they grow and shrink.
+        let p = t.presence
+        let visible: Float = id == dragID ? 0 : Float(p * p * (3 - 2 * p))
         t.icon.bounds = CGRect(origin: .zero, size: f.size)
         t.icon.position = CGPoint(x: f.midX, y: f.midY)
         t.icon.opacity = visible
@@ -920,7 +975,7 @@ final class DockView: NSView, NSDraggingSource {
         if t.presence < 1 {
             // Growing in or shrinking away: the light comes and goes with the tile.
             t.indicator.removeAnimation(forKey: "fade")
-            t.indicator.opacity = indicatorOpacity * Float(t.presence)
+            t.indicator.opacity = indicatorOpacity
         } else if t.indicator.opacity != indicatorOpacity {
             // Lights fade in and out as apps launch and quit.
             if t.placed && !reduceMotion {
@@ -1112,7 +1167,8 @@ final class DockView: NSView, NSDraggingSource {
     }
 
     private func updateLabel() {
-        guard let id = hovered, dragID == nil, !menuOpen, stackTileID == nil, let t = tiles[id] else {
+        // Not while the dock slides in: the label stands above the icons and would come into view first.
+        guard let id = hovered, hideProgress == 0, dragID == nil, !menuOpen, stackTileID == nil, let t = tiles[id] else {
             hideLabel(linger: dragID == nil && !menuOpen && stackTileID == nil)
             return
         }
@@ -1427,12 +1483,12 @@ final class DockView: NSView, NSDraggingSource {
         }
         guard !reduceMotion else { return }
         let bounce = CAKeyframeAnimation(keyPath: "transform.translation.y")
-        bounce.values = [0, t.frame.height * 0.6, 0]
+        bounce.values = [0, t.frame.height * LaunchBounce.heightRatio, 0]
         bounce.keyTimes = [0, 0.5, 1]
         // Quadratic ease-out going up and ease-in coming down: a parabolic hop.
         bounce.timingFunctions = [CAMediaTimingFunction(controlPoints: 0.25, 0.46, 0.45, 0.94),
                                   CAMediaTimingFunction(controlPoints: 0.55, 0.085, 0.68, 0.53)]
-        bounce.duration = 0.6
+        bounce.duration = LaunchBounce.period
         bounce.repeatCount = .infinity
         t.icon.add(bounce, forKey: "bounce")
     }
@@ -1445,6 +1501,74 @@ final class DockView: NSView, NSDraggingSource {
         let elapsed = t.icon.convertTime(CACurrentMediaTime(), from: nil) - bounce.beginTime
         let remaining = bounce.duration - elapsed.truncatingRemainder(dividingBy: bounce.duration)
         DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak t] in t?.icon.removeAnimation(forKey: "bounce") }
+    }
+
+    // MARK: Attention
+
+    /// An app asked for attention (`requestUserAttention`), or stopped wanting it: it was activated, or
+    /// the request ended. Its icon bounces as in Apple's Dock: in groups of three hops, every 2 s for as
+    /// long as the app wants attention. A group that has started always finishes.
+    func setWantsAttention(_ wants: Bool, pid: pid_t) {
+        if wants { attentionPIDs.insert(pid) } else { attentionPIDs.remove(pid) }
+        applyAttention(only: pid)
+    }
+
+    /// Brings the tiles of running apps in line with `attentionPIDs` (all of them, or one app's).
+    private func applyAttention(only pid: pid_t? = nil) {
+        // A request whose end was missed goes with its app.
+        if pid == nil { attentionPIDs = attentionPIDs.filter { NSRunningApplication(processIdentifier: $0) != nil } }
+        for (id, t) in tiles {
+            let running = t.item?.isRunning == true ? t.item.flatMap { model.runningApplication(for: $0)?.processIdentifier } : nil
+            guard let tilePID = t.attentionPID ?? running, pid == nil || tilePID == pid else { continue }
+            let wants = attentionPIDs.contains(tilePID)
+            guard wants != t.wantsAttention else { continue }
+            t.attentionPID = wants ? tilePID : nil
+            // A group already under way starts the next itself, if it's still wanted then.
+            if wants && t.attentionToken == 0 { attentionGroup(id) }
+        }
+    }
+
+    /// Starts a group of hops (on time: at `due`, unless that's well past), and the next one 2 s later
+    /// if the app still wants attention then.
+    private func attentionGroup(_ id: String, due: CFTimeInterval? = nil) {
+        guard let t = tiles[id] else { return }
+        guard t.wantsAttention, attentionBounces, !reduceMotion, !t.leaving else {
+            t.attentionToken = 0
+            return
+        }
+        attentionCount += 1
+        let token = attentionCount
+        t.attentionToken = token
+        let now = CACurrentMediaTime()
+        let start = due.map { now - $0 < 0.1 ? $0 : now } ?? now
+        t.attentionStart = start
+        addAttentionHops(t, hidden: hideProgress >= 1)
+        // A timer with no slack (GCD may run a 2 s wait 200 ms late), from this group's start, so the
+        // groups keep Apple's 2 s beat.
+        let next = start + AttentionBounce.period
+        let timer = Timer(timeInterval: max(0, next - now), repeats: false) { [weak self] _ in
+            guard let self, self.tiles[id]?.attentionToken == token else { return }
+            self.tiles[id]?.attentionToken = 0
+            self.attentionGroup(id, due: next)
+        }
+        timer.tolerance = 0
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// The current group's hops on the icon, from when it started. With the dock hidden, the icon
+    /// first rises (out of sight) to wait as far below the screen's edge as Apple's does, and hops
+    /// higher, so it comes right out.
+    private func addAttentionHops(_ t: Tile, hidden: Bool) {
+        let size = t.frame.height
+        let lift = hidden ? max(0, hiddenDistance - slideDistance - size * AttentionBounce.hiddenDepth) : 0
+        let frames = AttentionBounce.keyframes(hidden: hidden)
+        let hops = CAKeyframeAnimation(keyPath: "transform.translation.y")
+        hops.values = frames.heights.map { lift + size * $0 }
+        hops.keyTimes = frames.times.map { NSNumber(value: $0) }
+        hops.duration = AttentionBounce.groupDuration
+        hops.beginTime = t.icon.convertTime(t.attentionStart, from: nil)
+        t.attentionHidden = hidden
+        t.icon.add(hops, forKey: "attention")
     }
 
     // MARK: Dragging icons (reorder / remove)
@@ -2074,19 +2198,13 @@ final class DockView: NSView, NSDraggingSource {
     }
 }
 
-/// Auto-hide and magnification timings.
+/// Auto-hide timings. The motion itself follows Apple's Dock (`DockMotion`).
 enum AutoHide {
-    /// A pointer that stops on the bottom edge has to rest there this long before the dock comes up,
-    /// so clicks at the bottom of windows don't summon it. Pushing on into the edge skips the wait.
-    static let revealDelay: TimeInterval = 0.1
-    /// Two mouse events on the edge this close together are a push into it (the pointer is pinned
-    /// there while the mouse keeps moving): the dock comes up at once.
+    /// Two mouse events pushing into the edge this close together (the pointer is pinned there while
+    /// the mouse keeps moving down) bring the dock up at once, without the rest on the edge.
     static let pushWindow: TimeInterval = 0.25
-    /// How long after the pointer leaves before the dock goes.
-    static let hideDelay: TimeInterval = 0.2
-    /// The slide in is quick and settles into place; the slide out accelerates away.
-    static let showDuration: CFTimeInterval = 0.15
-    static let hideDuration: CFTimeInterval = 0.18
+    /// How long after the pointer leaves before the dock goes: at once, as Apple's does.
+    static let hideDelay: TimeInterval = 0
     /// With Reduce Motion the dock fades instead of sliding.
     static let fadeDuration: CFTimeInterval = 0.12
     /// Fading out when macOS shows its own Dock (fast, so the two never overlap) and back in.
@@ -2096,15 +2214,9 @@ enum AutoHide {
     static let transitionBlackout: TimeInterval = 0.4
     /// Bottom-corner margin left free for hot corners.
     static let cornerMargin: CGFloat = 8
-    /// Magnification eases in and out with this time constant (~0.09 s to settle).
-    static let magnifyTau: CFTimeInterval = 0.03
     /// After the settings panel closes, a dock that hides automatically goes this soon (the moment
     /// shows that it does, if that was just turned on).
     static let afterHoldDelay: TimeInterval = 0.5
-    /// How long an app's tile takes to grow in when it opens, or shrink away when it leaves.
-    static let arriveDuration: CFTimeInterval = 0.25
-    /// Icons sliding to new places after a reorder settle with this time constant (~0.15 s).
-    static let slideTau: CFTimeInterval = 0.05
     /// Click and hold this long to open an icon's menu.
     static let holdForMenu: TimeInterval = 0.5
 }

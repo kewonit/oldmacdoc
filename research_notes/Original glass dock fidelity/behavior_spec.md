@@ -56,7 +56,7 @@ scale = 1 + (d2' - d1') / (d2 - d1)               // Eq.4, applied to width AND 
 
 ## 2. Auto-hide
 - `autohide-delay` (delay before showing) defaults to **0.2 s** [S: MD]. A forum user recalls 0.24 s [S: https://spy.macrumors.com/threads/delaying-dock-autohide.2003990/]. It is likely the same in 10.5–10.9 [I].
-- `autohide-time-modifier` defaults to 0.5. MD says "By default, the Dock opening and closing animations take 0.5 seconds" [S: MD]. **Change your 0.22 s slide to about 0.5 s.** Setting it to 0 removes the animation [S: MD].
+- `autohide-time-modifier` is not a length in seconds, whatever MD says [S: MD]. Measured frame by frame on macOS 27.0.1, it multiplies a 0.2 s slide, and when unset the slide takes 0.2 s. Setting it to 0 removes the animation [S: MD]. Apple's own curves and the rest of the measurements are in `docs/TESTING.md`.
 - Easing is ease-in-out. The whole dock (shelf, icons and indicators) slides fully past the screen edge [I]. The patent says it "will animate (e.g., slide) downwards, offscreen" when the cursor leaves [S: P].
 - The reveal fires when the pointer hits the outermost pixel row of the screen edge, held for the delay. The trigger zone is limited to the dock's resting horizontal extent [I, moderate confidence]. The dock re-hides as soon as the pointer leaves the dock's bounds plus a small margin, with no delay [I].
 - The dock stays shown while one of its menus is open or during a drag that is over it [I].

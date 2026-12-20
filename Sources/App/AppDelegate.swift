@@ -18,6 +18,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var addDesktopSideSink: AnyCancellable?
     /// Keeps maximised windows clear of the dock while it doesn't hide.
     private var clearance: DockClearanceController?
+    /// Which apps want attention, so their icons bounce.
+    private let attention = AttentionMonitor()
     private var autoHideSink: AnyCancellable?
     private var accessibilityObserver: NSObjectProtocol?
     private var isDuplicate = false
@@ -56,7 +58,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appleDock.hide()
         dock = DockWindowController(model: model, settings: settings, icons: icons)
         dock?.showsInMissionControl = appleDock.sideEdge != nil
+        // Ours waits on the edge as long as Apple's would (its delay is parked, so the backup has the user's).
+        dock?.revealDelay = DockMotion.revealDelay(userValue: appleDock.usersAutohideDelay)
+        applyUsersDockSettings()
         dock?.view.openSettings = { [weak self] in self?.settingsPanel.open() }
+        // Icons bounce for apps that ask for attention, as in Apple's Dock (parked, it no longer does).
+        attention.onChange = { [weak self] pid, wants in self?.dock?.view.setWantsAttention(wants, pid: pid) }
+        if attention.start() {
+            for app in NSWorkspace.shared.runningApplications where attention.wantsAttention(app.processIdentifier) {
+                dock?.view.setWantsAttention(true, pid: app.processIdentifier)
+            }
+        }
         // Apple's Dock is parked hiding, so macOS maximises windows to the bottom of the screen: while ours
         // doesn't hide, they're shortened to end above it (with Accessibility).
         if let dock {
@@ -133,7 +145,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dock?.showsInMissionControl = edge != nil
     }
 
+    /// Ours slides as long as Apple's would (`autohide-time-modifier` can change at any time), and
+    /// bounces for attention unless the user turned that off for Apple's (`no-bouncing`).
+    private func applyUsersDockSettings() {
+        dock?.view.slideDuration = DockMotion.slideDuration(modifier: appleDock.usersTimeModifier)
+        dock?.view.attentionBounces = !appleDock.usersNoBouncing
+    }
+
     private func reassertAppleDock() {
+        applyUsersDockSettings()
         guard appleDock.isParked, case .reparked(let autohideTurnedOff) = appleDock.reassertIfNeeded() else { return }
         // "Turn Dock Hiding On/Off" was aimed at the dock on screen, which is ours.
         if autohideTurnedOff { settings.settings.autoHide.toggle() }
