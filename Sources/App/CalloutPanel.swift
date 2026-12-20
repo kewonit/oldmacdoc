@@ -2,7 +2,7 @@ import AppKit
 
 /// The look of the dock's menus and Grid stacks: Leopard's light menu on the Clear Glass shelf, and
 /// Snow Leopard's charcoal one (used through Mavericks) on Frosted and Smoke. Measured from Siracusa's
-/// screenshots (reports/Original Dock right click menus.md).
+/// screenshots.
 struct MenuStyle {
     var fill: NSColor
     var rim: NSColor?

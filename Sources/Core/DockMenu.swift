@@ -230,7 +230,7 @@ struct AppMenuState: Equatable {
 }
 
 /// The rows of each menu, in the original Dock's order: windows, the app's own items, Options,
-/// then Show All Windows, Hide and Quit (see reports/Original Dock right click menus.md).
+/// then Show All Windows, Hide and Quit.
 enum DockMenuBuilder {
     static let iconTitle = "Icon"
 

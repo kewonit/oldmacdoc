@@ -3,7 +3,7 @@ import CoreGraphics
 /// The original Dock's menus, and Leopard's Grid stacks, hang above the icon with a pointer aimed at it:
 /// a right-angled point 26 × 13 pt, centred on the icon, with the menu's left edge near the icon's
 /// (so the pointer sits about 25 pt in). Measured from Siracusa's Leopard and Snow Leopard screenshots
-/// and Apple's 2011–2013 guidelines (reports/Original Dock right click menus.md).
+/// and Apple's 2011–2013 guidelines.
 enum Callout {
     static let pointerWidth: CGFloat = 26
     static let pointerHeight: CGFloat = 13

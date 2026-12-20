@@ -1,8 +1,8 @@
 # Design and behaviour
 
-What OldMacDoc does and why, in detail. The research behind these choices, with sources, is in [`research_notes/`](../research_notes) and [`reports/`](../reports).
+What OldMacDoc does and why, in detail.
 
-- **Shelf, built to match the original 3D Dock** (measured specs in `research_notes/Original glass dock fidelity/`):
+- **Shelf, built to match the original 3D Dock:**
   - **Clear Glass** is the 10.5–10.7 shelf: a two-band grey floor, a dark seam, a bright 3 px front line, blue-white blob indicators on the floor, and the receding "zebra" separator before the Trash.
   - **Frosted** is the 10.8 shelf: a smooth cool floor over a blur, a 1 px white line, a 3 px opaque lip with white-bar indicators, and a thin groove separator.
   - **Smoke** is our own dark variant on the 10.8 shelf. The 10.9 bottom Dock wasn't dark.
@@ -23,7 +23,7 @@ What OldMacDoc does and why, in detail. The research behind these choices, with 
   - Drop files on an app to open them with it. Option-drop an image to make it that app's icon.
 - **Clicks and menus:**
   - Pressing darkens the icon in its own shape.
-  - Click-and-hold, right-click or Control-click opens the icon's menu, drawn as the original's: hanging above the icon with a 26 × 13 pt right-angled pointer aimed at it, its left edge near the icon's (research in `reports/Original Dock right click menus.md`). Clear Glass gets Leopard's light menu; Frosted and Smoke get Snow Leopard's charcoal one (black at 90%, a white rim, Lucida Grande 14, a blue gradient selection).
+  - Click-and-hold, right-click or Control-click opens the icon's menu, drawn as the original's: hanging above the icon with a 26 × 13 pt right-angled pointer aimed at it, its left edge near the icon's. Clear Glass gets Leopard's light menu; Frosted and Smoke get Snow Leopard's charcoal one (black at 90%, a white rim, Lucida Grande 14, a blue gradient selection).
   - It behaves like a menu: press, drag and release on a row, or click and then click a row; arrow keys, Return, Esc and typing to select; submenus open on hover and flip at the screen's edge; long menus scroll. Option turns Hide into Hide Others and Quit into Force Quit while the menu is open. With VoiceOver on, the same menu is shown as a system menu.
   - The rows are Apple's, in Apple's order: "Application Not Responding" when the app hangs; its windows (✓ the main one, ◆ minimized, • unsaved changes); the app's own items (Safari's New Window, Music's controls); Options (Keep in Dock, or Remove from Dock when it isn't open; Open at Login; Show in Finder; Assign To; and OldMacDoc's Icon submenu: Retro Finish / Original / Choose Image… / Reset); Show All Windows; Hide; Quit. Finder adds its own items (New Finder Window, New Smart Folder, Find…, Go to Folder…, Connect to Server…) and recent folders and has no Quit (Option gives Relaunch). Any other row Apple's menu has, in Options or after Show All Windows (Show Recents), is shown where Apple shows it and replays Apple's. The Trash has Open and Empty Trash; the separator has hiding, magnification and Dock Settings…. Titles come from the Dock's own strings, so they read as Apple's, in the same language.
   - Read fresh every time, with no flicker: the app's windows (from the app, until Apple's list is read), Open at Login (macOS's login items list) and Assign To (`app-bindings` and the desktops in `com.apple.spaces`; shown with more than one desktop).

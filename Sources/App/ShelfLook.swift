@@ -1,9 +1,8 @@
 import AppKit
 
-/// How each shelf style looks, from measurements of the original Dock (see
-/// research_notes/Original glass dock fidelity). Clear Glass is the 10.5–10.7 shelf, Frosted the
-/// 10.8 shelf, and Smoke our own dark variant built on the 10.8 shelf. Lengths are multiples of the
-/// resting icon size `s` (measured at s = 64 px). All art is drawn in code.
+/// How each shelf style looks, from measurements of the original Dock. Clear Glass is the 10.5–10.7
+/// shelf, Frosted the 10.8 shelf, and Smoke our own dark variant built on the 10.8 shelf. Lengths are
+/// multiples of the resting icon size `s` (measured at s = 64 px). All art is drawn in code.
 struct ShelfLook {
     enum Era { case leopard, mountainLion }
 

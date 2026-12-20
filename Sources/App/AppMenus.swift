@@ -84,8 +84,7 @@ enum AppWindows {
 /// Dock waits. It's read each time an app's menu opens, so the dock's menu has exactly Apple's rows: the menu
 /// opens at once with what's remembered and takes what's read in place. Each app's is also read while the
 /// display is asleep or the Mac is locked (again only once it may have changed, `AppleMenuFreshness`), so what's
-/// remembered is close to right from the first frame. Choosing one of its rows opens it once more (see
-/// reports/Original Dock right click menus.md).
+/// remembered is close to right from the first frame. Choosing one of its rows opens it once more.
 ///
 /// Everything that opens Apple's menu runs in turn on one background queue, so the dock keeps drawing
 /// while Apple's Dock answers and two openings never overlap. Results come back on the main thread.

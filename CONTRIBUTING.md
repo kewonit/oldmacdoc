@@ -60,7 +60,6 @@ Debug builds accept commands through a distributed notification, so visual chang
 - `Tests`: XCTest unit tests (`make test`).
 - `docs`: design notes, testing notes and the release process.
 - `website`: the project website, plain HTML and CSS with no build step. Its screenshots are of the running app, your own dock on a transparent background; regenerate them with `scripts/website/capture.sh` while a Debug build runs (`make run`). It needs `cwebp` (`brew install webp`).
-- `research_notes` and `reports`: the research behind the design, with sources. These only reference other projects; no third-party code is included in the app.
 
 ## Code style
 
