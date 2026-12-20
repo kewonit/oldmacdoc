@@ -119,7 +119,7 @@ struct Glide: Equatable {
 }
 
 /// Apple's Dock's timings, measured frame by frame on macOS 27.0.1 (120 Hz built-in display,
-/// 58 pt tiles). The raw measurements are in `docs/TESTING.md` under Rendering.
+/// 58 pt tiles). The raw measurements are in `docs/TESTING.md` under Motion compared with Apple's Dock.
 enum DockMotion {
     // MARK: Auto-hide
 

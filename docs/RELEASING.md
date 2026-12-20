@@ -1,36 +1,72 @@
 # Releasing
 
-A release is a universal app signed with the Developer ID, notarized and stapled; a notarized DMG; and a Sparkle update (zip plus appcast, with the release notes) on GitHub Releases. Installed copies check the appcast at `https://github.com/kewonit/oldmacdoc/releases/latest/download/appcast.xml` once a day.
+This page describes how to build, sign, and publish a release of OldMacDoc.
 
-## One-time setup
+A release contains the following:
 
-1. **Notarization:** store a notarytool profile for team 55W3P96VL4. It asks for an app-specific password from appleid.apple.com.
+- A universal app, signed with the Developer ID, notarized, and stapled.
+- A notarized DMG.
+- A Sparkle update: a zip file and an appcast that includes the release notes.
+
+The release is published on GitHub Releases. Installed copies check the appcast at `https://github.com/kewonit/oldmacdoc/releases/latest/download/appcast.xml` once a day.
+
+## Before you begin
+
+Complete these steps once on each Mac that you release from.
+
+1. Store a notarytool profile for team 55W3P96VL4. The command asks for an app-specific password, which you create at appleid.apple.com.
+
    ```sh
    xcrun notarytool store-credentials oldmacdoc-notary --apple-id <your Apple ID> --team-id 55W3P96VL4
    ```
-2. **Update signing key:** its private half is in your login keychain (account `com.kewonit.oldmacdoc`), and its public half is `SUPublicEDKey` in `project.yml`. Every update must be signed with it, or installed copies refuse it, so keep a backup somewhere safe:
+
+1. Back up the update signing key. The private key is in your login keychain, under the account `com.kewonit.oldmacdoc`. The public key is `SUPublicEDKey` in `project.yml`. Installed copies refuse any update that isn't signed with this key, so keep the backup somewhere safe.
+
    ```sh
    build/spm/artifacts/sparkle/Sparkle/bin/generate_keys --account com.kewonit.oldmacdoc -x oldmacdoc-sparkle-key.txt
    ```
-   `scripts/release.sh` stops if the keychain's key doesn't match `SUPublicEDKey`.
 
-## Each release
+   `scripts/release.sh` stops if the key in the keychain doesn't match `SUPublicEDKey`.
 
-1. Write the release notes under `## <version>` in `CHANGELOG.md`. They become the update's notes and the GitHub release's.
-2. Run `PUBLISH=1 scripts/release.sh <version>`. It:
-   - builds a universal archive, numbered from the version (1.2.3 is build 10203), so builds always go up;
-   - signs it with the Developer ID, notarizes and staples the app, then has `scripts/dmg/build.sh` make the DMG: the app and Applications standing on the glass shelf, laid out by `dmgbuild` (installed by hash from `scripts/dmg/requirements.txt` into `build/`, and set up again when that file changes). It checks the app inside the image before signing and notarizing it;
-   - makes the Sparkle zip and an appcast holding only this version, with the notes embedded and no deltas;
-   - uploads `OldMacDoc-<version>.dmg`, `OldMacDoc.dmg` (the website's download link), the zip and `appcast.xml` as a **draft** release `v<version>`.
-3. Check the draft, then publish it: `gh release edit v<version> --draft=false`. The appcast and the zip go live together.
-4. Check:
-   - `curl -sI https://github.com/kewonit/oldmacdoc/releases/latest/download/appcast.xml` finds it.
-   - The website's Download button gets the DMG, which opens with no warnings.
-   - An installed older version offers the update and installs it. Apple's Dock comes back for a moment while it restarts, then is parked again.
+## Publish a release
 
-## Testing an update before publishing
+1. In `CHANGELOG.md`, write the release notes under `## <version>`. The notes are used for the update and for the GitHub release.
+1. Run the release script:
 
-Build two lower versions from the release commit, serve an appcast locally, and point the older one at it. Sparkle accepts a plain `http://127.0.0.1` feed because updates are signed:
+   ```sh
+   PUBLISH=1 scripts/release.sh <version>
+   ```
+
+   The script does the following:
+
+   - Builds a universal archive. The build number comes from the version, so it always increases. For example, version 1.2.3 is build 10203.
+   - Signs the app with the Developer ID, and then notarizes and staples it.
+   - Runs `scripts/dmg/build.sh` to make the DMG. The DMG window shows the app and the Applications folder on the glass shelf, laid out by `dmgbuild`. `dmgbuild` is installed by hash from `scripts/dmg/requirements.txt` into `build/`, and installed again when that file changes. The script checks the app inside the image, and then signs and notarizes the image.
+   - Makes the Sparkle zip file and an appcast. The appcast contains only this version, with the notes embedded and no delta updates.
+   - Uploads `OldMacDoc-<version>.dmg`, `OldMacDoc.dmg`, the zip file, and `appcast.xml` as a draft release named `v<version>`. The website's download link points to `OldMacDoc.dmg`.
+
+1. Review the draft release, and then publish it:
+
+   ```sh
+   gh release edit v<version> --draft=false
+   ```
+
+   The appcast and the zip file go live at the same time.
+
+1. Verify the release:
+
+   - Check that this command finds the appcast:
+
+     ```sh
+     curl -sI https://github.com/kewonit/oldmacdoc/releases/latest/download/appcast.xml
+     ```
+
+   - Check that the website's **Download** button downloads the DMG, and that the DMG opens with no warnings.
+   - Check that an installed older version offers the update and installs it. Apple's Dock appears briefly while OldMacDoc restarts, and then it's parked again.
+
+## Test an update before you publish
+
+To test the update process, build two lower versions from the release commit, serve an appcast locally, and point the older version at it. Sparkle accepts a plain `http://127.0.0.1` feed because the updates are signed.
 
 ```sh
 BIN=build/spm/artifacts/sparkle/Sparkle/bin; T=build/update-test
@@ -48,11 +84,20 @@ defaults write com.kewonit.oldmacdoc SUFeedURL http://127.0.0.1:8765/appcast.xml
 defaults delete com.kewonit.oldmacdoc SULastCheckTime 2>/dev/null; open /Applications/OldMacDoc.app
 ```
 
-Install and relaunch, then check that About shows 0.9.1 (91) and that Apple's Dock is parked again (`defaults read com.apple.dock autohide-delay` is 100000). Afterwards remove the override: `defaults delete com.kewonit.oldmacdoc SUFeedURL`.
+Install the update and let the app relaunch. Then check the following:
 
-## Rebuilding a release's DMG
+- The About window shows version 0.9.1 (91).
+- Apple's Dock is parked again. `defaults read com.apple.dock autohide-delay` returns `100000`.
 
-To change only the disk image of a published release (its window, say), rebuild it around the same notarized app; the update zip and appcast stay as they are:
+When you finish, remove the feed override:
+
+```sh
+defaults delete com.kewonit.oldmacdoc SUFeedURL
+```
+
+## Rebuild the DMG of a published release
+
+To change only the disk image of a published release, such as its window layout, rebuild the DMG around the same notarized app. The update zip file and the appcast don't change.
 
 ```sh
 scripts/dmg/build.sh build/release/<version>/export/OldMacDoc.app build/release/<version>/OldMacDoc-<version>.dmg

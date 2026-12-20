@@ -5,13 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. If Apple's Dock stayed hidden, choose **Quit and Restore Apple's Dock** from the menu bar icon, or see Troubleshooting in the README.
-        Security problems should be reported privately; see SECURITY.md.
+        If Apple's Dock stays hidden, click the OldMacDoc menu bar icon and click **Quit**. If that doesn't work, see [Troubleshooting](https://github.com/kewonit/oldmacdoc#troubleshooting).
+
+        Report security problems privately. See [SECURITY.md](https://github.com/kewonit/oldmacdoc/blob/main/SECURITY.md).
   - type: textarea
     id: what-happened
     attributes:
       label: What happened?
-      description: What you saw, and what you expected instead.
+      description: What you saw, and what you expected to see.
     validations:
       required: true
   - type: textarea
@@ -28,14 +29,14 @@ body:
     id: app-version
     attributes:
       label: OldMacDoc version
-      description: From the menu bar icon or Settings, or the commit if you built it yourself.
+      description: Shown in the About window. If you built OldMacDoc yourself, give the commit.
     validations:
       required: true
   - type: input
     id: macos-version
     attributes:
       label: macOS version
-      placeholder: e.g. macOS 27.0.1
+      placeholder: For example, macOS 27.0.1
     validations:
       required: true
   - type: dropdown
@@ -51,9 +52,9 @@ body:
     id: setup
     attributes:
       label: Dock settings and displays
-      description: Shelf style, auto-hide on or off, magnification, number of displays and how they're arranged, Stage Manager on or off.
+      description: The shelf style, whether auto-hide is on, the magnification, the number of displays and how they're arranged, and whether Stage Manager is on.
   - type: textarea
     id: media
     attributes:
-      label: Screenshots, screen recordings or logs
-      description: A short screen recording helps a lot with visual or timing problems. Please avoid capturing anything private.
+      label: Screenshots, screen recordings, or logs
+      description: For visual or timing problems, attach a short screen recording. Don't capture anything private.

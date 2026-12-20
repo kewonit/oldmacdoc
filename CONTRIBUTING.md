@@ -1,87 +1,90 @@
 # Contributing to OldMacDoc
 
-Thanks for helping. Bug reports, fixes, performance work, accessibility improvements and anything that brings the dock closer to the original 3D glass Dock are all welcome.
+This guide describes how to set up the project, the rules that changes must follow, and how to submit a change.
 
-For anything bigger than a small fix, please open an issue first so we can agree on the approach before you spend time on it.
+These contributions are welcome:
 
-## Ground rules
+- Bug reports and bug fixes.
+- Performance improvements.
+- Accessibility improvements.
+- Changes that bring the dock closer to the original 3D glass Dock.
 
-These keep the project safe to publish and pleasant to run:
+For a change larger than a small fix, open an issue first to agree on the approach.
 
-- **No third-party or Apple artwork in the app.** App icons are restyled only on the user's Mac, at runtime. The shelf, Trash, indicators and other art are drawn in code. Don't commit app icons or images extracted from macOS. The one exception is the website: its screenshots show a real dock, so they include real apps' icons as they appear on a Mac.
-- **No new permissions.** The app needs no Accessibility, Screen Recording or Full Disk Access, and it should stay that way. If a feature truly needs one, it must be optional and off by default; discuss it in an issue first.
-- **Apple's Dock must always come back.** Anything that touches `com.apple.dock` must be backed up and restored on quit, on crash (the watchdog) and from older backups. Add a test for it.
-- **Private APIs need a fallback.** The app uses a few private SkyLight calls, loaded at runtime. New ones must fail safely when the symbols are missing, and the reason must be documented in the code.
-- **Idle is free.** With the pointer away from the dock, the app should use effectively 0% CPU. Timers and display links must stop when nothing is moving.
-- **Be kind.** Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+## Project rules
 
-## Setting up
+- **Don't add third-party or Apple artwork to the app.** The app restyles app icons at runtime, on the user's Mac. It draws the shelf, the Trash, the indicators, and all other art in code. Don't commit app icons or images extracted from macOS. The website is the only exception: its screenshots show a real dock, so they include other apps' icons.
+- **Don't add permissions.** The app asks only for Accessibility. It doesn't ask for Screen Recording or Full Disk Access. If a feature needs another permission, the feature must be optional and off by default. Discuss it in an issue first.
+- **Always restore Apple's Dock.** Back up any change to `com.apple.dock`, and restore it when the app quits, when it crashes (through the watchdog), and from older backups. Add a test for the change.
+- **Give private APIs a fallback.** The app loads a few private SkyLight and LaunchServices calls at runtime. A new private call must fail safely when its symbol is missing. Document the reason for the call in the code.
+- **Use no CPU when idle.** When the pointer is away from the dock, the app must use close to 0% CPU. Stop timers and display links when nothing is moving.
+- **Follow the code of conduct.** Everyone who takes part must follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-You need macOS 14 Sonoma or later, Xcode 16 or later and [XcodeGen](https://github.com/yonaskolb/XcodeGen):
+## Set up the project
+
+### Requirements
+
+- macOS 14 Sonoma or later.
+- Xcode 16 or later.
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+
+### Build and run
 
 ```sh
 brew install xcodegen
 git clone https://github.com/kewonit/oldmacdoc.git
 cd oldmacdoc
-make project   # generates OldMacDoc.xcodeproj from project.yml
-make test      # unit tests
-make run       # builds and runs the app (Debug, signed ad hoc)
-make icon      # redraws the app icon from the shelf art (only after changing that art)
-make dmg-background  # redraws the disk image window the same way
+make project         # Generate OldMacDoc.xcodeproj from project.yml.
+make test            # Run the unit tests.
+make run             # Build and run a Debug build, signed ad hoc.
+make icon            # Redraw the app icon from the shelf art. Run this only after you change that art.
+make dmg-background  # Redraw the disk image background from the shelf art.
 ```
 
-The Xcode project is generated and isn't checked in. Edit `project.yml` for target, build-setting and resource changes, then run `make project` again.
+The Xcode project is generated and isn't checked in. To change targets, build settings, or resources, edit `project.yml` and run `make project` again.
 
-### Your own Dock while developing
+### Restore your Dock after debugging
 
-Running the app parks Apple's Dock (auto-hide, a very long reveal delay, no bouncing, and on a free side edge at its smallest size) and restores it when you quit from the menu bar icon. If a debugging session leaves it parked, run:
+While the app runs, it parks Apple's Dock. It turns on auto-hide, sets a very long reveal delay, and turns off bouncing. If a side edge of the main display is free, it also moves Apple's Dock to that edge at its smallest size. The app restores Apple's Dock when you quit from the menu bar icon.
 
-```sh
-defaults delete com.apple.dock autohide-delay
-defaults delete com.apple.dock no-bouncing
-defaults delete com.apple.dock orientation
-defaults delete com.apple.dock tilesize
-defaults delete com.apple.dock magnification
-killall Dock
-```
+If a debugging session leaves Apple's Dock parked, follow the steps in [Troubleshooting](README.md#apples-dock-stays-hidden).
 
-That puts it back at the bottom at the default size; set your own size in System Settings.
+The app keeps your original values in `~/Library/Application Support/OldMacDoc/apple-dock-backup.json` until it restores them.
 
-Your original values are saved in `~/Library/Application Support/OldMacDoc/apple-dock-backup.json` until the app restores them.
+### Drive the dock without the mouse
 
-### Driving the dock without the mouse
-
-Debug builds accept commands through a distributed notification, so visual changes can be tested without moving your real pointer. See [docs/TESTING.md](docs/TESTING.md).
+Debug builds accept commands through a distributed notification. Use them to test visual changes without moving the real pointer. For the list of commands, see [Testing](docs/TESTING.md).
 
 ## Project layout
 
-- `Sources/Core`: logic with no UI. This includes Dock parking, the icon engine, plate detection, layout maths and shelf geometry, and it is compiled into the unit tests. Put new logic here when you can, with a test.
-- `Sources/App`: the dock window and view, the model, the menu bar item (which holds the settings) and the WindowServer monitor.
-- `Tests`: XCTest unit tests (`make test`).
-- `docs`: design notes, testing notes and the release process.
-- `website`: the project website, plain HTML and CSS with no build step. Its screenshots are of the running app, your own dock on a transparent background; regenerate them with `scripts/website/capture.sh` while a Debug build runs (`make run`). It needs `cwebp` (`brew install webp`).
+- `Sources/Core`: Logic with no UI, including Dock parking, the icon engine, plate detection, layout math, and shelf geometry. The unit tests compile this folder. Put new logic here when you can, and add a test.
+- `Sources/App`: The dock window and view, the model, the menu bar item and its settings panel, and the WindowServer monitor.
+- `Tests`: XCTest unit tests. Run them with `make test`.
+- `docs`: Design notes, testing notes, and the release process.
+- `scripts`: Tools for releases, the disk image, the app icon, and the website.
+- `website`: The project website, in plain HTML and CSS with no build step. Its screenshots show the running app: your own dock on a transparent background. To regenerate them, run `scripts/website/capture.sh` while a Debug build runs (`make run`). The script needs `cwebp`, which you can install with `brew install webp`.
 
 ## Code style
 
-- Swift, 4-space indentation, lines up to about 130 characters (see `.editorconfig`).
-- Match the surrounding code. Prefer small, focused types, and keep platform calls out of `Sources/Core` so they stay testable.
-- Comments explain *why*, not what. Doc comments go on anything non-obvious, especially workarounds for macOS behaviour; note the macOS version you saw it on.
-- Avoid force unwraps outside places where failure is a programming error.
-- New warnings are treated as bugs: the build should stay warning-free.
+- Use Swift with 4-space indentation and lines of up to about 130 characters. See `.editorconfig`.
+- Match the surrounding code. Prefer small, focused types. Keep platform calls out of `Sources/Core` so that the code there stays testable.
+- Write comments that explain why the code does something, not what it does. Add doc comments to anything that isn't obvious, especially workarounds for macOS behavior. Note the macOS version where you saw the behavior.
+- Don't force-unwrap, except where a failure is a programming error.
+- Treat new warnings as bugs. The build must stay free of warnings.
 
 ## Tests
 
-Run `make test` before opening a pull request. CI runs the same tests plus a universal Release build on every push and pull request.
+Run `make test` before you open a pull request. CI runs the same tests and a universal Release build on every push and pull request.
 
-UI behaviour that can't be unit-tested, such as Mission Control or the auto-hide slide, should be described in the pull request. Include the macOS version and what you checked; screenshots or a short screen recording help a lot for visual changes.
+Some UI behavior can't be covered by unit tests, such as Mission Control or the auto-hide slide. For these changes, describe what you checked in the pull request, and include the macOS version. For visual changes, add screenshots or a short screen recording.
 
 ## Commits and pull requests
 
 - Keep each pull request to one topic.
-- Write descriptive commit messages: a short imperative subject (up to about 72 characters), a blank line, then a body that explains what changed and why.
-- Update `CHANGELOG.md` under the unreleased version for user-visible changes, and the docs if behaviour changes.
+- Write a commit message with a short imperative subject line of up to about 72 characters, a blank line, and a body that explains what changed and why.
+- For user-visible changes, update `CHANGELOG.md` under the unreleased version. If behavior changes, update the docs.
 - Fill in the pull request template, including how you tested.
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE) that covers this project.
+By contributing, you agree that your contributions are licensed under the project's [MIT License](LICENSE).

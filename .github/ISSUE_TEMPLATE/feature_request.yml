@@ -1,19 +1,19 @@
 name: Feature request
-description: Suggest an improvement or something the original Dock did that's missing.
+description: Suggest an improvement, or a feature of the original Dock that's missing.
 labels: ["enhancement"]
 body:
   - type: textarea
     id: problem
     attributes:
       label: What would you like to do?
-      description: Describe the problem or the use case rather than only the solution.
+      description: Describe the problem or the use case, not only the solution.
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
       label: How should it work?
-      description: If the original 10.5–10.9 Dock did this, describe how it behaved there.
+      description: If the original Dock in Mac OS X 10.5 to OS X 10.9 did this, describe how it worked.
   - type: textarea
     id: alternatives
     attributes:
@@ -23,5 +23,5 @@ body:
     attributes:
       label: Permissions
       options:
-        - label: I understand OldMacDoc avoids features that need Accessibility, Screen Recording or Full Disk Access unless they're optional.
+        - label: I understand that OldMacDoc asks only for Accessibility, and that a feature that needs another permission must be optional and off by default.
           required: true
