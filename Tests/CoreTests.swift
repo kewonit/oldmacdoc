@@ -689,6 +689,23 @@ final class DockMenuTests: XCTestCase {
         XCTAssertFalse(menu.contains { $0.command == .open }, "a running app has no Open")
     }
 
+    func testApplesWindowsAndExtraRowsTakeTheirPlaces() {
+        var state = AppMenuState(isRunning: true, keepsInDock: true)
+        state.windows = [MenuWindow(title: "Here", isMain: true)]
+        let elsewhere = DockMenuItem.item("Elsewhere", .apple(AppleMenuPath(indexes: [1], titles: ["Elsewhere"])))
+        state.appleWindows = [.item("Here", .focusWindow(0), mark: .check), elsewhere]
+        state.extraOptions = [.item("Something New", .apple(AppleMenuPath(indexes: [3, 3], titles: ["Options", "Something New"])))]
+        state.extraTail = [.item("Show Recents", .apple(AppleMenuPath(indexes: [6], titles: ["Show Recents"])))]
+        state.canShowAllWindows = true
+        let menu = DockMenuBuilder.app(state, strings: s)
+        XCTAssertEqual(titles(menu), ["Here", "Elsewhere", "---", "Options", "---", "Show All Windows", "Show Recents", "Hide", "Quit"])
+        XCTAssertEqual(titles(options(menu)), ["Keep in Dock", "Show in Finder", "Something New", "---", "Icon"])
+        // Not running: Apple's Show Recents comes before Open.
+        var closed = AppMenuState(isRunning: false)
+        closed.extraTail = state.extraTail
+        XCTAssertEqual(Array(titles(DockMenuBuilder.app(closed, strings: s)).suffix(2)), ["Show Recents", "Open"])
+    }
+
     func testAppThatIsNotRunning() {
         var state = AppMenuState(isRunning: false, keepsInDock: true)
         state.appleGroups = [[.item("Report.numbers", .apple(AppleMenuPath(indexes: [0], titles: ["Report.numbers"])))]]
@@ -843,6 +860,85 @@ final class AppleMenuMirrorTests: XCTestCase {
         let snap = AppleMenuMirror.parse(menu, windowTitles: [], strings: .english)
         XCTAssertEqual(snap.groups.map { $0.map(\.title) }, [["Budget.numbers", "Trip.numbers"]])
         XCTAssertEqual(snap.openAtLogin, true)
+        XCTAssertNil(AppleMenuMirror.parse(menu, windowTitles: [], isRunning: false, strings: .english).windows,
+                     "an app that isn't running has no windows")
+    }
+
+    func testKeepsApplesWindowsApartFromTheAppsItems() {
+        let snap = AppleMenuMirror.parse(safari, windowTitles: ["Inbox"], strings: .english)
+        XCTAssertEqual(snap.windows?.map(\.title), ["Inbox"])
+        XCTAssertEqual(snap.windows?.first?.mark, .check)
+        XCTAssertEqual(snap.windows?.first?.command, .apple(AppleMenuPath(indexes: [0], titles: ["Inbox"])))
+        // Windows on another desktop, which the app doesn't report, are Apple's to list.
+        let menu = [node("Elsewhere", "✓"), node("Also elsewhere", "◆"), sep, node("New Window"), sep,
+                    node("Options", nil, [node("Keep in Dock")])]
+        XCTAssertEqual(AppleMenuMirror.parse(menu, windowTitles: [], strings: .english).windows?.map(\.title),
+                       ["Elsewhere", "Also elsewhere"])
+        // A running app with no windows.
+        let none = [node("New Window"), sep, node("Options", nil, [node("Keep in Dock")]), sep, node("Quit")]
+        XCTAssertEqual(AppleMenuMirror.parse(none, windowTitles: [], strings: .english).windows, [])
+    }
+
+    func testEveryMarkIsKept() {
+        let menu = [node("Report", "•"), node("Draft", "◆"), sep, node("Shuffle", nil, [node("On", "-"), node("Off", "✓")]), sep,
+                    node("Options", nil, [node("Keep in Dock")])]
+        let snap = AppleMenuMirror.parse(menu, windowTitles: ["Report"], strings: .english)
+        XCTAssertEqual(snap.windows?.map(\.mark), [.bullet, .diamond])
+        XCTAssertEqual(snap.groups[0][0].submenu?.map(\.mark), [.dash, .check])
+    }
+
+    func testRowsOldMacDocDoesntDoItselfArePassedThrough() {
+        let menu = [node("Inbox", "✓"), sep, node("New Window"), sep,
+                    node("Options", nil, [node("Keep in Dock", "✓"), node("Open at Login"), node("Show in Finder"),
+                                          node("Something New"), sep, node("Assign To"), node("All Desktops"), node("None", "✓")]),
+                    sep, node("Show All Windows"), node("Show Recents"), node("Hide"), node("Hide Others", alt: true),
+                    node("Quit"), node("Force Quit", alt: true)]
+        let snap = AppleMenuMirror.parse(menu, windowTitles: ["Inbox"], strings: .english)
+        XCTAssertEqual(snap.extraOptions.map(\.title), ["Something New"])
+        XCTAssertEqual(snap.extraOptions[0].command, .apple(AppleMenuPath(indexes: [4, 3], titles: ["Options", "Something New"])))
+        XCTAssertEqual(snap.extraTail.map(\.title), ["Show Recents"])
+        XCTAssertNil(snap.extraTail[0].optionTitle, "Hide Others belongs to Hide, which OldMacDoc does itself")
+        XCTAssertEqual(snap.assignTo.map(\.title), ["Assign To", "All Desktops", "None"])
+        // A not-running app's Show Recents comes before Open.
+        let closed = [node("Options", nil, [node("Remove from Dock")]), sep, node("Show Recents"), node("Open")]
+        XCTAssertEqual(AppleMenuMirror.parse(closed, windowTitles: [], isRunning: false, strings: .english).extraTail.map(\.title),
+                       ["Show Recents"])
+    }
+
+    /// Finder's menu as Apple's Dock shows it on macOS 27, with one desktop (no Options).
+    func testFindersOwnItemsAndRecentFolders() {
+        let menu = [node("Documents", "✓"), node("Downloads"), sep,
+                    node("New Finder Window"), node("New Smart Folder"), node("Find…"), sep,
+                    node("Go to Folder…"), node("Connect to Server…"), sep,
+                    node("Applications"), node("Desktop"), node("Github"), sep,
+                    node("Show All Windows"), node("Hide"), node("Hide Others", alt: true), node("Relaunch", alt: true)]
+        let snap = AppleMenuMirror.parse(menu, windowTitles: ["Documents"], strings: .english)
+        XCTAssertEqual(snap.windows?.map(\.title), ["Documents", "Downloads"])
+        XCTAssertEqual(snap.groups.map { $0.map(\.title) },
+                       [["New Finder Window", "New Smart Folder", "Find…"], ["Go to Folder…", "Connect to Server…"],
+                        ["Applications", "Desktop", "Github"]])
+        XCTAssertTrue(snap.extraTail.isEmpty)
+        XCTAssertTrue(snap.canShowAllWindows)
+
+        var state = AppMenuState(isRunning: true, isFinder: true)
+        state.appleWindows = snap.windows
+        state.appleGroups = snap.groups
+        state.canShowAllWindows = true
+        let built = DockMenuBuilder.app(state, strings: .english)
+        XCTAssertEqual(titles(visibleRows(built, option: false)),
+                       ["Documents", "Downloads", "---", "New Finder Window", "New Smart Folder", "Find…", "---",
+                        "Go to Folder…", "Connect to Server…", "---", "Applications", "Desktop", "Github", "---",
+                        "Options", "---", "Show All Windows", "Hide"])
+        XCTAssertFalse(built.contains { $0.command == .newFinderWindow }, "the fallback is only for when nothing is read")
+    }
+
+    func testWindowTitlesAreNeverRemembered() throws {
+        var snap = AppleMenuMirror.parse(safari, windowTitles: ["Inbox"], strings: .english)
+        XCTAssertNotNil(snap.windows)
+        snap = snap.withoutWindows
+        XCTAssertNil(snap.windows)
+        let data = try JSONEncoder().encode(AppleMenuArchive(menus: ["s|running": .init(snapshot: snap, readAt: 1)]))
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("Inbox"))
     }
 }
 

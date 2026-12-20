@@ -81,10 +81,11 @@ enum AppWindows {
 
 /// Reads each app's menu from Apple's Dock, which is still running while parked, and replays a choice
 /// on it. Opening Apple's menu puts it on screen for a frame or two, at the middle of the edge where Apple's
-/// Dock waits, so it's never opened just to show a menu: each app's is read while the display is asleep or
-/// the Mac is locked, and remembered (read again then only once it may have changed, `AppleMenuFreshness`).
-/// Choosing one of its rows opens it once more (see reports/Original Dock right click menus.md), and so does
-/// asking whether an app that's slow to answer has stopped responding.
+/// Dock waits. It's read each time an app's menu opens, so the dock's menu has exactly Apple's rows: the menu
+/// opens at once with what's remembered and takes what's read in place. Each app's is also read while the
+/// display is asleep or the Mac is locked (again only once it may have changed, `AppleMenuFreshness`), so what's
+/// remembered is close to right from the first frame. Choosing one of its rows opens it once more (see
+/// reports/Original Dock right click menus.md).
 ///
 /// Everything that opens Apple's menu runs in turn on one background queue, so the dock keeps drawing
 /// while Apple's Dock answers and two openings never overlap. Results come back on the main thread.
@@ -187,7 +188,7 @@ final class AppleDockMenus {
 
     /// Remembers what was read for `key`, asked for at `asked`: still out of date if the app was touched since.
     private func store(_ snapshot: AppleMenuSnapshot, for key: String, asked: TimeInterval) {
-        cache[key] = Entry(snapshot: snapshot, readAt: Self.now, usedSince: (touchedAt[key] ?? -.infinity) >= asked)
+        cache[key] = Entry(snapshot: snapshot.withoutWindows, readAt: Self.now, usedSince: (touchedAt[key] ?? -.infinity) >= asked)
         scheduleSave()
     }
 
@@ -355,8 +356,9 @@ final class AppleDockMenus {
     /// safe to call there) and, once true, Apple's menu isn't opened, or is closed unread if it was already asked
     /// for: whoever wanted it has gone. Asking again while a read is under way waits for it, unless either can
     /// be called off like that. When the wait for Apple's menu runs out, `done` is called at once with nil.
+    /// `wait`: how long to wait for Apple's menu, unless `fresh` (2.5 s), or `whileHidden` (1 s).
     func read(_ item: DockModel.Item, pid: pid_t?, windowTitles: Set<String>?, fresh: Bool, whileHidden: Int? = nil,
-              unless: (() -> Bool)? = nil, done: @escaping (AppleMenuSnapshot?) -> Void) {
+              wait: TimeInterval = 0.25, unless: (() -> Bool)? = nil, done: @escaping (AppleMenuSnapshot?) -> Void) {
         guard AccessibilityAccess.isTrusted else { done(nil); return }
         let key = Self.key(item, pid: pid)
         // A read that can be called off is its caller's own: nobody else's answer depends on it.
@@ -366,6 +368,7 @@ final class AppleDockMenus {
         let strings = strings
         let onScreen = onScreen
         let showings = showings
+        let ordinaryWait = wait
         let wanted = { (whileHidden.map { Self.screenIsHidden() && showings.value == $0 } ?? true) && unless?() != true }
         let skipped = whileHidden != nil ? "skipped: the screen can be seen" : "skipped: no longer wanted"
         let queue = queue
@@ -404,7 +407,7 @@ final class AppleDockMenus {
                 return
             }
             // Nobody's waiting on a read while the screen is hidden: Apple's Dock gets a little longer.
-            let wait: TimeInterval = fresh ? 2.5 : whileHidden != nil ? 1 : 0.25
+            let wait: TimeInterval = fresh ? 2.5 : whileHidden != nil ? 1 : ordinaryWait
             let shownAt = ProcessInfo.processInfo.systemUptime
             let nodes = Self.readMenu(of: tile, wait: wait, onScreen: onScreen, queue: queue, unless: { !wanted() },
                                       timedOut: { deliver(nil, wanted() ? "no menu" : skipped) })
@@ -629,19 +632,37 @@ final class AppleDockMenus {
         return nil
     }
 
+    /// What's read of each row, in one call per row: Apple's menu is on screen until it's all read.
+    private static let rowAttributes: [String] = [kAXTitleAttribute, kAXMenuItemMarkCharAttribute, kAXEnabledAttribute,
+                                                  kAXMenuItemCmdModifiersAttribute, kAXChildrenAttribute]
+
     private static func nodes(_ items: [AXUIElement], depth: Int) -> [AppleMenuNode] {
         items.map { item in
-            let modifiers = ax(item, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0
+            let values = attributes(of: item)
+            let modifiers = values[3] as? Int ?? 0
             var children: [AppleMenuNode] = []
-            if depth < 2, let sub = axChildren(item).first(where: { axRole($0) == kAXMenuRole }) {
+            if depth < 2, let sub = (values[4] as? [AXUIElement])?.first(where: { axRole($0) == kAXMenuRole }) {
                 children = nodes(axChildren(sub), depth: depth + 1)
             }
             // Option-only rows: the Option modifier and no Command (kAXMenuItemModifierOption | NoCommand).
-            return AppleMenuNode(title: ax(item, kAXTitleAttribute) as? String ?? "",
-                                 mark: ax(item, kAXMenuItemMarkCharAttribute) as? String,
-                                 isEnabled: ax(item, kAXEnabledAttribute) as? Bool ?? true,
+            return AppleMenuNode(title: values[0] as? String ?? "",
+                                 mark: values[1] as? String,
+                                 isEnabled: values[2] as? Bool ?? true,
                                  isOptionAlternate: modifiers & 2 != 0 && modifiers & 8 != 0,
                                  children: children)
+        }
+    }
+
+    /// `rowAttributes` of `item`, nil where it has none; one at a time if asking for them together fails.
+    private static func attributes(of item: AXUIElement) -> [AnyObject?] {
+        let names = rowAttributes
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(item, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values) == .success,
+              let array = values as [AnyObject]?, array.count == names.count else { return names.map { ax(item, $0) } }
+        return array.map { value in
+            // A missing attribute comes back as an AXValue holding its error.
+            if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError { return nil }
+            return value is NSNull ? nil : value
         }
     }
 }

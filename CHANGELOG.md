@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.7
+
+- **Menus match Apple's Dock, row for row.** Each app's menu now has exactly what Apple's Dock shows when you Control-click it. Finder gets New Smart Folder, Go to Folder…, Connect to Server… and its recent folders back, and every app's own items and recent files are current, such as Pause while Music plays.
+- **All of an app's windows.** Windows on other desktops are listed too, in Apple's order and with its marks, including • for unsaved changes.
+- **Nothing Apple adds is left out.** Rows such as Show Recents appear where Apple puts them.
+- The menu opens at once and fills in a moment later. Apple's hidden Dock can flash its own menu at the edge of the screen while it's read. To stop that, turn App items in menus off in the settings panel.
+
 ## 1.2.6
 
 - **App items are there as soon as you log in.** An app's own items and recent files are now remembered between launches, instead of being missing each time OldMacDoc starts until your screen has been off. They're kept in OldMacDoc's cache on your Mac, and removed if you turn App items in menus off.

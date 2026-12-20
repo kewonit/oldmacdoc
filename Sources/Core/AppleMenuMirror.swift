@@ -34,6 +34,9 @@ enum AppleMenuFreshness {
 /// Dock, Show in Finder, Hide, Quit) is left out: Keep in Dock in particular is about Apple's own pins.
 struct AppleMenuSnapshot: Equatable, Codable {
     var notResponding = false
+    /// A running app's windows as Apple lists them (those on other desktops too), rows that replay Apple's;
+    /// nil for an app that isn't running. Only for the menu being opened: never remembered (`withoutWindows`).
+    var windows: [DockMenuItem]?
     /// The app's own items, then its recent documents or folders, as groups of rows that replay Apple's.
     var groups: [[DockMenuItem]] = []
     var openAtLogin: Bool?
@@ -41,6 +44,17 @@ struct AppleMenuSnapshot: Equatable, Codable {
     /// The Assign To title and its choices.
     var assignTo: [DockMenuItem] = []
     var canShowAllWindows = false
+    /// Rows in Options that OldMacDoc doesn't do itself, before Assign To.
+    var extraOptions: [DockMenuItem] = []
+    /// Rows after Options that OldMacDoc doesn't do itself (Show Recents).
+    var extraTail: [DockMenuItem] = []
+
+    /// As it's remembered: window titles are only for the menu they were read for.
+    var withoutWindows: AppleMenuSnapshot {
+        var copy = self
+        copy.windows = nil
+        return copy
+    }
 }
 
 /// The apps' menus as kept on disk between launches, so they're there from the first right-click rather than
@@ -53,7 +67,7 @@ struct AppleMenuArchive: Equatable, Codable {
     }
 
     /// Goes up when what's kept changes shape: a file from another version is left unread.
-    static let currentVersion = 1
+    static let currentVersion = 2
     /// A menu not read for this long belongs to an app that has left the dock: it isn't kept.
     static let maxAge: TimeInterval = 30 * 24 * 3600
 
@@ -70,8 +84,8 @@ struct AppleMenuArchive: Equatable, Codable {
 }
 
 enum AppleMenuMirror {
-    /// - Parameter windowTitles: the app's windows as it reports them now. The group of Apple's rows
-    ///   that lists them is left out (OldMacDoc lists windows live from the app instead).
+    /// - Parameter windowTitles: the app's windows as it reports them now, to tell the group of Apple's rows that
+    ///   lists them from the app's own items. That group goes in `windows`, apart from the app's items.
     /// - Parameter isRunning: only a running app's menu starts with its windows (one that isn't lists recent documents).
     static func parse(_ top: [AppleMenuNode], windowTitles: Set<String>, isRunning: Bool = true, strings: DockStrings) -> AppleMenuSnapshot {
         var snapshot = AppleMenuSnapshot()
@@ -101,8 +115,12 @@ enum AppleMenuMirror {
             snapshot.notResponding = true
             middle.removeFirst()
         }
-        if isRunning, let first = middle.first, looksLikeWindows(first.map(\.node), windowTitles: windowTitles) {
-            middle.removeFirst()
+        if isRunning {
+            snapshot.windows = []
+            if let first = middle.first, looksLikeWindows(first.map(\.node), windowTitles: windowTitles) {
+                snapshot.windows = first.map { item($0.node, path: AppleMenuPath(indexes: [$0.index], titles: [$0.node.title])) }
+                middle.removeFirst()
+            }
         }
         // Apple's Keep in Dock and Remove from Dock are about Apple's own pins (the Apps tile puts Remove
         // from Dock at the top level): never offered.
@@ -110,17 +128,14 @@ enum AppleMenuMirror {
         snapshot.groups = middle.map { group in
             var rows: [DockMenuItem] = []
             for (i, node) in group where !applesPins.contains(node.title) {
-                if node.isOptionAlternate, !rows.isEmpty {
-                    rows[rows.count - 1].optionTitle = node.title
-                    rows[rows.count - 1].optionCommand = .apple(AppleMenuPath(indexes: [i], titles: [node.title]))
-                } else {
-                    rows.append(item(node, path: AppleMenuPath(indexes: [i], titles: [node.title])))
-                }
+                append(node, path: AppleMenuPath(indexes: [i], titles: [node.title]), to: &rows)
             }
             return rows
         }.filter { !$0.isEmpty }
 
         if let g = optionsGroup, let options = groups[g].first(where: { $0.node.title == strings[.options] }) {
+            // Rows OldMacDoc has its own of (or never offers, as they're about Apple's pins).
+            let known: Set<String> = [strings[.keepInDock], strings[.removeFromDock], strings[.showInFinder]]
             var inAssign = false
             for (j, child) in options.node.children.enumerated() {
                 let path = AppleMenuPath(indexes: [options.index, j], titles: [options.node.title, child.title])
@@ -133,7 +148,24 @@ enum AppleMenuMirror {
                     snapshot.assignTo.append(.header(child.title))
                 } else if inAssign {
                     snapshot.assignTo.append(item(child, path: path))
+                } else if !known.contains(child.title) {
+                    append(child, path: path, to: &snapshot.extraOptions)
                 }
+            }
+        }
+        // After Options: whatever OldMacDoc doesn't do itself, in Apple's order.
+        // An Option alternate goes with the row before it only if that row was taken.
+        for group in groups[end...] {
+            var tookLast = false
+            for (i, node) in group {
+                let take = !own.contains(node.title) && !applesPins.contains(node.title)
+                    && !(node.title == strings[.options] && !node.children.isEmpty)
+                if node.isOptionAlternate {
+                    if take, tookLast { append(node, path: AppleMenuPath(indexes: [i], titles: [node.title]), to: &snapshot.extraTail) }
+                    continue
+                }
+                tookLast = take
+                if take { append(node, path: AppleMenuPath(indexes: [i], titles: [node.title]), to: &snapshot.extraTail) }
             }
         }
         snapshot.canShowAllWindows = groups[end...].contains { $0.contains { $0.node.title == strings[.showAllWindows] } }
@@ -159,8 +191,30 @@ enum AppleMenuMirror {
         nodes.contains { $0.mark == "◆" || $0.mark == "✓" || windowTitles.contains($0.title) }
     }
 
+    /// Adds `node` to `rows`, or, if it's an Option alternate, puts it in place of the row before it while Option is
+    /// held (one with nothing before it is left out, as it can't be shown on its own).
+    private static func append(_ node: AppleMenuNode, path: AppleMenuPath, to rows: inout [DockMenuItem]) {
+        if node.isOptionAlternate {
+            guard !rows.isEmpty else { return }
+            rows[rows.count - 1].optionTitle = node.title
+            rows[rows.count - 1].optionCommand = .apple(path)
+        } else {
+            rows.append(item(node, path: path))
+        }
+    }
+
+    static func mark(_ char: String?) -> DockMenuItem.Mark {
+        switch char {
+        case "✓", "✔": return .check
+        case "◆", "♦": return .diamond
+        case "•": return .bullet
+        case "-", "–", "−": return .dash
+        default: return .none
+        }
+    }
+
     private static func item(_ node: AppleMenuNode, path: AppleMenuPath) -> DockMenuItem {
-        let mark: DockMenuItem.Mark = node.mark == "✓" ? .check : (node.mark == "◆" ? .diamond : .none)
+        let mark = mark(node.mark)
         var row = DockMenuItem.item(node.title, .apple(path), mark: mark, enabled: node.isEnabled)
         if !node.children.isEmpty {
             row.submenu = node.children.enumerated().map { j, child in

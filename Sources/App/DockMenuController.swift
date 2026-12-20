@@ -466,7 +466,7 @@ final class DockMenuController {
                             switch r.kind {
                             case .separator: return "---"
                             case .header: return "[\(r.title)]"
-                            case .item: return (r.mark == .check ? "✓ " : r.mark == .diamond ? "◆ " : "") + r.title
+                            case .item: return (r.mark.glyph.map { $0 + " " } ?? "") + r.title
                                 + (r.isEnabled ? "" : " (disabled)") + (r.submenu != nil || r.folderPath != nil ? " ▸" : "")
                             }
                         }]
@@ -604,10 +604,8 @@ final class MenuRowsView: NSView {
                 let attrs: [NSAttributedString.Key: Any] = [.font: style.font, .foregroundColor: color, .paragraphStyle: paragraph]
                 let lineHeight = ceil(style.font.ascender - style.font.descender)
                 let textY = r.minY + (r.height - lineHeight) / 2
-                switch row.mark {
-                case .check: ("✓" as NSString).draw(at: NSPoint(x: MenuStyle.markInset, y: textY), withAttributes: attrs)
-                case .diamond: ("◆" as NSString).draw(at: NSPoint(x: MenuStyle.markInset, y: textY), withAttributes: attrs)
-                case .none: break
+                if let glyph = row.mark.glyph {
+                    (glyph as NSString).draw(at: NSPoint(x: MenuStyle.markInset, y: textY), withAttributes: attrs)
                 }
                 if let path = row.iconPath {
                     let image = icons[path] ?? {
@@ -666,7 +664,7 @@ final class MenuRowsView: NSView {
             e.setAccessibilityRole(.menuItem)
             e.setAccessibilityLabel(rows[i].title)
             e.setAccessibilityEnabled(rows[i].isSelectable)
-            if rows[i].mark != .none { e.setAccessibilityValue(rows[i].mark == .check ? "checked" : "minimized") }
+            if let spoken = rows[i].mark.spoken { e.setAccessibilityValue(spoken) }
             e.setAccessibilityFrameInParentSpace(rowRect(i))
             return e
         }

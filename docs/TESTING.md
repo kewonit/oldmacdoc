@@ -56,8 +56,8 @@ A Debug build is a new binary to macOS each time, so it usually isn't allowed Ac
   - In Mission Control and App Exposé macOS still shows its own Dock, as a strip on the side edge it's parked on. Hiding it completely would need private SkyLight tricks that take over the front process, so it isn't done.
   - Ours staying on screen and coming up in Mission Control (`.stationary`, with Apple's Dock on a side edge) is covered by unit tests for the parking only; check it by hand with F3 and App Exposé, in both auto-hide modes.
   - Show Desktop wasn't exercised on macOS 27: its launch arguments no longer work, and the trigger needs a real key or gesture.
-- **App items in menus (1.2.5),** on a real Mac with a build signed to keep Accessibility:
-  - Right-clicking apps, a not-running app, the Trash and the separator never opened Apple's menu (`appleMenuOpens` stayed 0), with nothing remembered and after a full read.
+- **App items in menus (1.2.5; from 1.2.7 also read each time a menu opens),** on a real Mac with a build signed to keep Accessibility:
+  - 1.2.5: right-clicking apps, a not-running app, the Trash and the separator never opened Apple's menu (`appleMenuOpens` stayed 0), with nothing remembered and after a full read. From 1.2.7 each app's menu opens it once (`appleMenuOpens` goes up by one, `appleMenuResults` shows the read); the Trash and the separator still never do.
   - Display asleep (`pmset displaysleepnow`): all 19 apps read, about 50 ms each. Woken 2 s in: the reads that opened Apple's menu were all before the wake, and the next one was skipped. Woken and slept again mid-read: the reading started over and finished. Started while the screen could be seen: nothing read.
   - The screen saver posted `com.apple.screenIsLocked` as it started (the Mac locked), but no stop or unlock notice when it was ended by killing it: why the state is asked of macOS each time.
   - App items in menus off: no items and nothing read while asleep. Apple's Dock parked on the left: read the same. Hiding off, all three shelves and keyboard navigation: menus unchanged. Without Accessibility: menus without app items, nothing read.

@@ -34,7 +34,32 @@ enum DockCommand: Equatable, Codable {
 
 struct DockMenuItem: Equatable, Codable {
     enum Kind: String, Equatable, Codable { case item, separator, header }
-    enum Mark: String, Equatable, Codable { case none, check, diamond }
+    /// As Apple's menus mark rows: ✓ on, ◆ a minimized window, • a document with unsaved changes, – mixed.
+    enum Mark: String, Equatable, Codable {
+        case none, check, diamond, bullet, dash
+
+        /// The character drawn before the title, as Apple's menus draw it.
+        var glyph: String? {
+            switch self {
+            case .none: return nil
+            case .check: return "✓"
+            case .diamond: return "◆"
+            case .bullet: return "•"
+            case .dash: return "–"
+            }
+        }
+
+        /// What VoiceOver says of it.
+        var spoken: String? {
+            switch self {
+            case .none: return nil
+            case .check: return "checked"
+            case .diamond: return "minimized"
+            case .bullet: return "unsaved changes"
+            case .dash: return "mixed"
+            }
+        }
+    }
 
     var kind: Kind = .item
     var title = ""
@@ -183,6 +208,9 @@ struct AppMenuState: Equatable {
     var notResponding = false
     /// The app's windows, read live.
     var windows: [MenuWindow] = []
+    /// The windows as Apple's Dock lists them, read as this menu opened: used instead of `windows`, as they
+    /// include those on other desktops, in Apple's order and with Apple's marks.
+    var appleWindows: [DockMenuItem]?
     /// Rows from Apple's own menu for this app: its own items, recent documents or folders, in groups.
     var appleGroups: [[DockMenuItem]] = []
     /// Nil when it can't be known: the row is left out.
@@ -193,6 +221,10 @@ struct AppMenuState: Equatable {
     /// Apple's Assign To block (its title, then the choices), when there's more than one desktop.
     var assignTo: [DockMenuItem] = []
     var canShowAllWindows = false
+    /// Rows Apple's menu has that OldMacDoc doesn't do itself: in Options (after Show in Finder), and at the end
+    /// (after Show All Windows, such as Show Recents). Each replays Apple's.
+    var extraOptions: [DockMenuItem] = []
+    var extraTail: [DockMenuItem] = []
     var iconMode: IconMode = .retro
     var hasIconOverride = false
 }
@@ -205,7 +237,9 @@ enum DockMenuBuilder {
     static func app(_ s: AppMenuState, strings: DockStrings) -> [DockMenuItem] {
         var groups: [[DockMenuItem]] = []
         if s.isRunning, s.notResponding { groups.append([.header(strings[.applicationNotResponding])]) }
-        if s.isRunning, !s.windows.isEmpty {
+        if s.isRunning, let apple = s.appleWindows {
+            groups.append(apple)
+        } else if s.isRunning, !s.windows.isEmpty {
             groups.append(s.windows.enumerated().map { i, w in
                 .item(w.title.isEmpty ? "Untitled" : w.title, .focusWindow(i),
                       mark: w.isMinimized ? .diamond : (w.isMain ? .check : .none))
@@ -228,6 +262,7 @@ enum DockMenuBuilder {
             }
             options.append(.item(strings[.showInFinder], .showInFinder))
         }
+        options += s.extraOptions
         if !s.assignTo.isEmpty {
             options.append(.separator)
             options += s.assignTo
@@ -239,6 +274,7 @@ enum DockMenuBuilder {
         if s.isRunning {
             var tail: [DockMenuItem] = []
             if s.canShowAllWindows { tail.append(.item(strings[.showAllWindows], .showAllWindows)) }
+            tail += s.extraTail
             var hide = s.isHidden ? DockMenuItem.item(strings[.show], .unhide) : .item(strings[.hide], .hide)
             hide.optionTitle = strings[.hideOthers]
             hide.optionCommand = .hideOthers
@@ -257,7 +293,7 @@ enum DockMenuBuilder {
             }
             groups.append(tail)
         } else {
-            groups.append([.item(strings[.open], .open)])
+            groups.append(s.extraTail + [.item(strings[.open], .open)])
         }
         return joined(groups)
     }

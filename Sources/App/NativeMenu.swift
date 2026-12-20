@@ -22,8 +22,17 @@ final class NativeMenu: NSObject {
             case .item:
                 let row = add(item.title, item.command, to: menu)
                 row.isEnabled = item.isEnabled
-                row.state = item.mark == .none ? .off : .on
-                if item.mark == .diamond { row.onStateImage = NSImage(systemSymbolName: "diamond.fill", accessibilityDescription: "minimized") }
+                switch item.mark {
+                case .none: row.state = .off
+                case .dash: row.state = .mixed
+                case .check: row.state = .on
+                case .diamond:
+                    row.state = .on
+                    row.onStateImage = NSImage(systemSymbolName: "diamond.fill", accessibilityDescription: "minimized")
+                case .bullet:
+                    row.state = .on
+                    row.onStateImage = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "unsaved changes")
+                }
                 if let path = item.iconPath {
                     let icon = NSWorkspace.shared.icon(forFile: path)
                     icon.size = NSSize(width: 16, height: 16)

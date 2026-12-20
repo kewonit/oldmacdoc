@@ -1711,20 +1711,26 @@ final class DockView: NSView, NSDraggingSource {
             return
         }
         // Apple's menu is asked off the main thread, so the dock keeps drawing meanwhile. The menu opens at once
-        // and shows Application Not Responding in place if Apple's Dock says so (with VoiceOver it waits).
-        if NSWorkspace.shared.isVoiceOverEnabled {
+        // with what's remembered and takes Apple's rows in place as they're read, with Application Not Responding
+        // if Apple's Dock says so. With VoiceOver it waits for them: a system menu can't change while it's open.
+        let voiceOver = NSWorkspace.shared.isVoiceOverEnabled
+        if voiceOver {
             pendingMenu = (anchor, held, NSWorkspace.shared.frontmostApplication?.processIdentifier)
-            // Nothing is on screen yet: VoiceOver says why.
-            NSAccessibility.post(element: window, notification: .announcementRequested,
-                                 userInfo: [.announcement: "Checking whether \(item.name) is responding",
-                                            .priority: NSAccessibilityPriorityLevel.high.rawValue])
+            // Nothing is on screen yet, maybe for a while: VoiceOver says why.
+            if fresh {
+                NSAccessibility.post(element: window, notification: .announcementRequested,
+                                     userInfo: [.announcement: "Checking whether \(item.name) is responding",
+                                                .priority: NSAccessibilityPriorityLevel.high.rawValue])
+            }
         } else {
             presentMenu(items, anchor: anchor, held: held)
         }
         let generation = menuGeneration
         // If this menu closes first, Apple's isn't opened for it, or is closed the moment it shows.
         let closes = menuCloses.value
+        // With the menu already up, a slow Apple's Dock is worth waiting for; nothing is shown until then with VoiceOver.
         appleMenus.read(item, pid: base.pid, windowTitles: Set(base.state.windows.map(\.title)), fresh: fresh,
+                        wait: voiceOver ? 0.25 : 1.5,
                         unless: { [menuCloses] in menuCloses.value != closes }) { [weak self] snapshot in
             self?.appleMenuRead(snapshot, generation: generation)
         }
@@ -1883,26 +1889,40 @@ final class DockView: NSView, NSDraggingSource {
         return (state, slow, app?.processIdentifier)
     }
 
-    /// Whether an app's menu needs Apple's read for it as it opens (and afresh), or nil when what's remembered will
-    /// do. Each read puts Apple's menu on screen for a moment, at the middle of the edge Apple's Dock is parked
-    /// on, so the app's own items and recent files are only ever read while the screen can't be seen
-    /// (`AppleDockMenus.readWhileHidden`). Only a slow app's is read now: only Apple's Dock can say it has
-    /// stopped responding.
+    /// Whether an app's menu reads Apple's as it opens (true: waiting longer, to let Apple's Dock say whether a slow
+    /// app has stopped responding), or nil when it doesn't. It's read every time App items in menus is on, so the
+    /// rows are exactly Apple's; that puts Apple's menu on screen for a moment, at the middle of the edge Apple's
+    /// Dock is parked on. With it off, only a slow app's is read: only Apple's Dock can say it has stopped responding.
     private func appleReadNeeded(_ item: DockModel.Item, base: (state: AppMenuState, slow: Bool, pid: pid_t?)) -> Bool? {
-        base.slow ? true : nil
+        if base.slow { return true }
+        return settings.settings.appleMenuItems && AccessibilityAccess.isTrusted ? false : nil
     }
 
-    /// An app's menu: its windows (read from the app as it opened), its own items, recent documents, Open at Login
-    /// and Assign To (from Apple's Dock: as read for this menu, else as remembered), and the rest, which
-    /// OldMacDoc does itself.
+    /// An app's menu: its windows (as Apple's Dock lists them, once read for this menu; until then from the app),
+    /// its own items, recent documents, Open at Login, Assign To and any other rows of Apple's (from Apple's Dock:
+    /// as read for this menu, else as remembered), and the rest, which OldMacDoc does itself.
     private func appMenuItems(_ item: DockModel.Item, base: (state: AppMenuState, slow: Bool, pid: pid_t?)) -> [DockMenuItem] {
         var state = base.state
         let fromApple = settings.settings.appleMenuItems
         let snapshot = menuAppleRead ?? appleMenus.remembered(for: item, pid: base.pid)
         if let snapshot {
             state.notResponding = base.slow && snapshot.notResponding
-            if fromApple { state.appleGroups = snapshot.groups }
+            if fromApple {
+                state.appleGroups = snapshot.groups
+                state.extraOptions = snapshot.extraOptions
+                state.extraTail = snapshot.extraTail
+            }
             state.openAtLogin = snapshot.openAtLogin
+        }
+        // Apple's window list includes those on other desktops. A row naming just one window the app reports
+        // brings it forward directly; any other replays Apple's.
+        if fromApple, state.isRunning, let rows = menuAppleRead?.windows {
+            state.appleWindows = rows.map { row in
+                var row = row
+                let matches = menuWindows.indices.filter { menuWindows[$0].info.title == row.title }
+                if matches.count == 1, row.submenu == nil { row.command = .focusWindow(matches[0]) }
+                return row
+            }
         }
         // Open at Login and Assign To are read live, so they're never out of date; changing them replays Apple's row.
         let hasTile = appleMenus.hasTile(for: item)
@@ -1918,7 +1938,11 @@ final class DockView: NSView, NSDraggingSource {
         }
         // As Apple's: only for an app with windows. Those on other desktops the app doesn't list, and what's
         // remembered of Apple's menu may be missing or out of date, so the window server is asked.
-        state.canShowAllWindows = hasTile && (!state.windows.isEmpty || base.pid.map(AppWindows.existOnAnyDesktop(pid:)) == true)
+        if let read = menuAppleRead {
+            state.canShowAllWindows = read.canShowAllWindows
+        } else {
+            state.canShowAllWindows = hasTile && (!state.windows.isEmpty || base.pid.map(AppWindows.existOnAnyDesktop(pid:)) == true)
+        }
         return DockMenuBuilder.app(state, strings: strings)
     }
 

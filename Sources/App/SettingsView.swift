@@ -229,11 +229,11 @@ struct SettingsView: View {
         }
     }
 
-    /// Each app's own items are copied from Apple's Dock while the screen can't be seen (asleep or locked).
+    /// Each app's own items are read from Apple's Dock as its menu opens (and while the screen can't be seen).
     private var appleItemsToggle: some View {
         VStack(alignment: .leading, spacing: 3) {
             switchRow("App items in menus", isOn: $store.settings.appleMenuItems)
-            Text("Like New Window and recent files. Updated while your screen is off.")
+            Text("Like New Window and recent files, read from Apple's Dock each time a menu opens. Its own menu may flash at the edge of the screen.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
