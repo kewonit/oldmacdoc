@@ -14,7 +14,12 @@ final class DockModel {
         var keepsInDock: Bool
         /// Set for a folder (a stack), after the apps; nil for an app.
         var stackID: String?
+        /// Quit, with work it started still running ("Running in Background"; see `BackgroundApps`). Its tile
+        /// stays until that work ends.
+        var isRunningInBackground = false
         var isStack: Bool { stackID != nil }
+        /// Running, or quit with work still running: either way its tile stays until it's gone.
+        var isRunningOrInBackground: Bool { isRunning || isRunningInBackground }
     }
 
     struct Pin: Codable, Equatable {
@@ -35,6 +40,8 @@ final class DockModel {
     /// Folders in the dock, kept in their own file (stacks.json), so dock.json stays as it was.
     let stacks: StackStore
     var onChange: (() -> Void)?
+    /// Apps that have quit with work still running, which Apple's Dock keeps on show.
+    private let background = BackgroundAppMonitor()
 
     private let storeURL: URL
     private var observers: [NSObjectProtocol] = []
@@ -52,10 +59,18 @@ final class DockModel {
         normalizeFinder()
         save()
         let nc = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
-                     NSWorkspace.didActivateApplicationNotification] {
-            observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.rebuild() })
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                // A quit app may have work left running; a relaunched one has none of its own any more.
+                self?.background.refresh()
+                self?.rebuild()
+            })
         }
+        observers.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) {
+            [weak self] _ in self?.rebuild()
+        })
+        background.onChange = { [weak self] in self?.rebuild() }
+        background.refresh()
         rebuild()
     }
 
@@ -68,10 +83,17 @@ final class DockModel {
         }
         let runningIDs = Set(running.compactMap(\.bundleIdentifier))
         let runningPaths = Set(running.compactMap { $0.bundleURL?.standardizedFileURL.path })
+        let inBackground = BackgroundApps.apps(in: background.records, running: runningIDs.union(runningPaths))
+        let backgroundIDs = Set(inBackground.compactMap(\.bundleID))
+        let backgroundPaths = Set(inBackground.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path })
+        let isInBackground = { (bundleID: String?, path: String) in
+            (bundleID.map(backgroundIDs.contains) ?? false) || backgroundPaths.contains(path)
+        }
 
-        // Pins waiting for their app to quit leave once it has.
+        // Pins waiting for their app to quit leave once it has, and any work it left running has ended.
         let leaving = pins.filter { pin in
             pin.removeOnQuit == true && !(pin.bundleID.map(runningIDs.contains) ?? false) && !runningPaths.contains(pin.path)
+                && !isInBackground(pin.bundleID, URL(fileURLWithPath: pin.path).standardizedFileURL.path)
         }
         if !leaving.isEmpty {
             pins.removeAll { pin in leaving.contains { $0.id == pin.id } }
@@ -88,18 +110,33 @@ final class DockModel {
         var seen = Set<String>()
         for pin in pins {
             guard let url = resolve(pin), seen.insert(pin.id).inserted else { continue }
-            let isRunning = (pin.bundleID.map(runningIDs.contains) ?? false) || runningPaths.contains(url.standardizedFileURL.path)
+            let path = url.standardizedFileURL.path
+            let isRunning = (pin.bundleID.map(runningIDs.contains) ?? false) || runningPaths.contains(path)
             result.append(Item(id: pin.id, url: url, bundleID: pin.bundleID, name: Self.displayName(url),
-                               isPinned: true, isRunning: isRunning, keepsInDock: pin.removeOnQuit != true))
+                               isPinned: true, isRunning: isRunning, keepsInDock: pin.removeOnQuit != true,
+                               isRunningInBackground: !isRunning && isInBackground(pin.bundleID, path)))
         }
+        var others: [String: Item] = [:]
+        var runningOrder: [String] = []
         for app in running {
             guard let url = app.bundleURL else { continue }
             let id = app.bundleIdentifier ?? url.path
             guard seen.insert(id).inserted else { continue }
-            result.append(Item(id: id, url: url, bundleID: app.bundleIdentifier,
-                               name: app.localizedName ?? Self.displayName(url), isPinned: false, isRunning: true,
-                               keepsInDock: false))
+            others[id] = Item(id: id, url: url, bundleID: app.bundleIdentifier,
+                              name: app.localizedName ?? Self.displayName(url), isPinned: false, isRunning: true,
+                              keepsInDock: false)
+            runningOrder.append(id)
         }
+        // Apps that quit with work still running keep their place among the others, as in Apple's Dock.
+        var backgroundOrder: [String] = []
+        for app in inBackground where seen.insert(app.id).inserted {
+            let url = URL(fileURLWithPath: app.path)
+            others[app.id] = Item(id: app.id, url: url, bundleID: app.bundleID, name: app.name ?? Self.displayName(url),
+                                  isPinned: false, isRunning: false, keepsInDock: false, isRunningInBackground: true)
+            backgroundOrder.append(app.id)
+        }
+        result += BackgroundApps.order(running: runningOrder, background: backgroundOrder, previous: items.map(\.id))
+            .compactMap { others[$0] }
         // Folders follow the apps; a folder that's gone (an unplugged disk) keeps its place for when it's back.
         for stack in stacks.pins where FileManager.default.fileExists(atPath: stack.path) {
             result.append(Item(id: stack.id, url: stack.url, bundleID: nil, name: stack.name, isPinned: true,
@@ -173,7 +210,7 @@ final class DockModel {
             }
         } else {
             guard canRemove(id), let i = pins.firstIndex(where: { $0.id == id }) else { return }
-            if item(id)?.isRunning == true { pins[i].removeOnQuit = true } else { pins.remove(at: i) }
+            if item(id)?.isRunningOrInBackground == true { pins[i].removeOnQuit = true } else { pins.remove(at: i) }
         }
         save(); rebuild()
     }

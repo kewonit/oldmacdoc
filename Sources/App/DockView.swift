@@ -125,6 +125,10 @@ final class DockView: NSView, NSDraggingSource {
     /// The original labels: Lucida Grande 14 on a translucent black pill.
     private let labelFont = NSFont(name: "LucidaGrande", size: 14) ?? NSFont.systemFont(ofSize: 14)
     private var labelSizes: [String: CGSize] = [:]
+    /// What the label shows now: the name, and the line under it if any.
+    private var labelKey = ""
+    /// The line under the name of an app that has quit with work still running, in Apple's Dock's words.
+    private let backgroundLabel = BackgroundApps.label()
 
     // MARK: Interaction state
 
@@ -491,6 +495,7 @@ final class DockView: NSView, NSDraggingSource {
             }
             t.presenceTarget = 0
             t.item?.isRunning = false
+            t.item?.isRunningInBackground = false
             stopBounce(id)
             // Keep its place: just after the nearest tile before it that's still there.
             let at = previous[..<i].last(where: { merged.contains($0) }).flatMap { merged.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
@@ -970,8 +975,10 @@ final class DockView: NSView, NSDraggingSource {
         t.shadow.opacity = visible * look.shadowOpacity
         // Indicators keep their size while icons magnify.
         t.indicator.position = CGPoint(x: f.midX, y: indicatorY)
-        let running = settings.settings.showIndicators && (t.item?.isRunning ?? false)
-        let indicatorOpacity: Float = running ? visible : 0
+        // An app that has quit with work still running keeps a faint light, a quarter of the usual, as in
+        // Apple's Dock.
+        let light: Float = t.item?.isRunning == true ? 1 : t.item?.isRunningInBackground == true ? 0.25 : 0
+        let indicatorOpacity: Float = settings.settings.showIndicators ? visible * light : 0
         if t.presence < 1 {
             // Growing in or shrinking away: the light comes and goes with the tile.
             t.indicator.removeAnimation(forKey: "fade")
@@ -1151,6 +1158,7 @@ final class DockView: NSView, NSDraggingSource {
     private func accessibilityValue(_ item: DockModel.Item, badge: String?) -> String? {
         var parts: [String] = []
         if item.isRunning { parts.append("running") }
+        if item.isRunningInBackground { parts.append(backgroundLabel.lowercased()) }
         if let badge { parts.append(badge.isEmpty ? "badge" : "badge \(badge)") }
         return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
@@ -1177,22 +1185,50 @@ final class DockView: NSView, NSDraggingSource {
         label.opacity = 1
         labelBackground.opacity = 1
         let name = t.item?.name ?? "Trash"
-        let text = labelSizes[name] ?? {
-            let size = (name as NSString).size(withAttributes: [.font: labelFont])
-            let rounded = CGSize(width: ceil(size.width), height: ceil(size.height))
-            labelSizes[name] = rounded
-            return rounded
-        }()
-        // A pill with 5 × 12 pt padding, about 10 pt above the icon.
+        // An app that has quit with work still running says so on a second line, as in Apple's Dock.
+        let detail = t.item?.isRunningInBackground == true ? backgroundLabel : nil
+        let key = detail.map { name + "\n" + $0 } ?? name
+        let text = labelSize(name, detail)
+        // A pill with 5 × 12 pt padding, about 10 pt above the icon; two lines keep one line's corners.
         let w = text.width + 24, h = text.height + 10
         let x = min(max(4, t.frame.midX - w / 2), bounds.width - w - 4)
         let y = min(t.frame.maxY + 10, bounds.height - h - 2)
-        labelBackground.cornerRadius = h / 2
+        labelBackground.cornerRadius = (labelSize(name, nil).height + 10) / 2
         labelBackground.frame = CGRect(x: x, y: y, width: w, height: h)
         label.frame = CGRect(x: x, y: y + 4, width: w, height: text.height + 2)
-        if (label.string as? String) != name { label.string = name }
+        if labelKey != key {
+            labelKey = key
+            label.string = detail == nil ? name : labelText(name, detail)
+        }
         label.isHidden = false
         labelBackground.isHidden = false
+    }
+
+    private func labelSize(_ name: String, _ detail: String?) -> CGSize {
+        let key = detail.map { name + "\n" + $0 } ?? name
+        if let size = labelSizes[key] { return size }
+        let size = detail == nil ? (name as NSString).size(withAttributes: [.font: labelFont]) : labelText(name, detail).size()
+        let rounded = CGSize(width: ceil(size.width), height: ceil(size.height))
+        labelSizes[key] = rounded
+        return rounded
+    }
+
+    /// The name, and under it a smaller, dimmer line. (A name alone is plain text in the label's own font.)
+    private func labelText(_ name: String, _ detail: String?) -> NSAttributedString {
+        let centred = NSMutableParagraphStyle()
+        centred.alignment = .center
+        // Core Animation draws with Core Text, which takes its colour under its own key.
+        func line(_ string: String, _ font: NSFont, _ white: CGFloat) -> NSAttributedString {
+            NSAttributedString(string: string, attributes: [
+                .font: font, .paragraphStyle: centred, .foregroundColor: NSColor(white: 1, alpha: white),
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: white)])
+        }
+        let text = NSMutableAttributedString(attributedString: line(name, labelFont, 1))
+        if let detail {
+            let small = NSFont(descriptor: labelFont.fontDescriptor, size: round(labelFont.pointSize * 0.86)) ?? labelFont
+            text.append(line("\n" + detail, small, 0.7))
+        }
+        return text
     }
 
     /// The original Dock keeps the last label up for about 250 ms after the pointer leaves, then fades it.
@@ -1307,7 +1343,8 @@ final class DockView: NSView, NSDraggingSource {
         }.map(\.id)
         state["tiles"] = displayOrder.compactMap { id -> [String: Any]? in
             guard let t = tiles[id] else { return nil }
-            return ["id": id, "x": t.frame.midX, "running": t.item?.isRunning ?? false, "name": t.item?.name ?? "Trash",
+            return ["id": id, "x": t.frame.midX, "running": t.item?.isRunning ?? false,
+                    "background": t.item?.isRunningInBackground ?? false, "name": t.item?.name ?? "Trash",
                     "art": t.stackKey, "badge": t.badgeLabel as Any]
         }
         return state
@@ -1602,8 +1639,9 @@ final class DockView: NSView, NSDraggingSource {
         let far = p.y > standY + tileSize * maxScale + 24 || p.x < shelfRect.minX - tileSize || p.x > shelfRect.maxX + tileSize
         dragFar = far
         let item = tiles[id]?.item
-        // Only pinned apps that aren't running go up in a puff; running apps slide back.
-        let poofs = model.canRemove(id) && (item?.isPinned ?? false) && !(item?.isRunning ?? false)
+        // Only pinned apps that aren't running go up in a puff; running apps (and those still working in
+        // the background) slide back.
+        let poofs = model.canRemove(id) && (item?.isPinned ?? false) && !(item?.isRunningOrInBackground ?? false)
         if far && !poofs { return }
         if far && poofs {
             if !dragOutside {
@@ -1668,8 +1706,10 @@ final class DockView: NSView, NSDraggingSource {
             } else if let final, let index = final.firstIndex(of: id) {
                 model.place(id, at: index)
             }
-            // A running app dragged off stays until it quits.
-            if releasedFar, item?.isRunning == true, item?.isPinned == true, model.canRemove(id) { model.setPinned(id, false) }
+            // A running app dragged off stays until it quits (and any work it left running has ended).
+            if releasedFar, item?.isRunningOrInBackground == true, item?.isPinned == true, model.canRemove(id) {
+                model.setPinned(id, false)
+            }
         }
         reload()
         onPointerActivity?()

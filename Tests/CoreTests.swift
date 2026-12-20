@@ -655,6 +655,84 @@ final class AppBundleInfoTests: XCTestCase {
     }
 }
 
+/// LaunchServices records as `_LSCopyApplicationInformation` gives them for an app that has quit.
+private func quitRecord(_ id: String?, path: String, type: String = "Foreground", workLeft: Any? = true,
+                        name: String? = nil) -> [String: Any] {
+    var record: [String: Any] = [BackgroundApps.typeKey: type, BackgroundApps.pathKey: path]
+    record[BackgroundApps.bundleIDKey] = id
+    record[BackgroundApps.exitedWithWorkKey] = workLeft
+    record[BackgroundApps.nameKey] = name
+    return record
+}
+
+final class BackgroundAppsTests: XCTestCase {
+    func testAppsThatQuitWithWorkLeftStayInTheDock() {
+        let apps = BackgroundApps.apps(in: [
+            quitRecord("com.example.claude", path: "/Applications/Claude.app", name: "Claude"),
+            quitRecord("com.example.discord", path: "/Applications/Discord.app", workLeft: NSNumber(value: 1)),
+        ])
+        XCTAssertEqual(apps, [
+            BackgroundApps.App(bundleID: "com.example.claude", path: "/Applications/Claude.app", name: "Claude"),
+            BackgroundApps.App(bundleID: "com.example.discord", path: "/Applications/Discord.app", name: nil),
+        ])
+        XCTAssertEqual(apps.map(\.id), ["com.example.claude", "com.example.discord"])
+        let unbundledID = BackgroundApps.apps(in: [quitRecord(nil, path: "/Applications/Tool.app")])
+        XCTAssertEqual(unbundledID.map(\.id), ["/Applications/Tool.app"], "an app without an identifier goes by its path")
+    }
+
+    func testOnlyDockAppsWithWorkLeftCount() {
+        let apps = BackgroundApps.apps(in: [
+            // LaunchServices marks agents and helpers the same way; Apple's Dock never shows them.
+            quitRecord("com.pilotmoon.scroll-reverser", path: "/Applications/Scroll Reverser.app", type: "UIElement"),
+            quitRecord("org.sparkle-project.Sparkle.Updater", path: "/Applications/X.app/Contents/Updater.app",
+                       type: "BackgroundOnly"),
+            // Quit with nothing left running: gone, as always.
+            quitRecord("com.example.done", path: "/Applications/Done.app", workLeft: false),
+            quitRecord("com.example.unknown", path: "/Applications/Unknown.app", workLeft: nil),
+            // A bare executable isn't an app on the dock.
+            quitRecord(nil, path: "/usr/local/bin/tool"),
+            [BackgroundApps.typeKey: "Foreground", BackgroundApps.exitedWithWorkKey: true],
+        ])
+        XCTAssertEqual(apps, [])
+    }
+
+    func testAnAppOpenedAgainIsJustRunning() {
+        let records = [
+            quitRecord("com.example.claude", path: "/Applications/Claude.app"),
+            quitRecord("com.example.notes", path: "/Applications/Notes.app"),
+            quitRecord(nil, path: "/Applications/Tool.app"),
+        ]
+        let apps = BackgroundApps.apps(in: records, running: ["com.example.claude", "/Applications/Tool.app"])
+        XCTAssertEqual(apps.map(\.id), ["com.example.notes"])
+        // Two records of one app (each instance quit with work left) make one tile.
+        XCTAssertEqual(BackgroundApps.apps(in: records + records).count, 3)
+    }
+
+    func testTileKeepsItsPlaceWhenItsAppQuits() {
+        // Safari, Claude, Notes were running; Claude quit with work left.
+        let previous = ["com.apple.finder", "com.apple.Safari", "com.example.claude", "com.apple.Notes"]
+        XCTAssertEqual(BackgroundApps.order(running: ["com.apple.Safari", "com.apple.Notes"], background: ["com.example.claude"],
+                                            previous: previous),
+                       ["com.apple.Safari", "com.example.claude", "com.apple.Notes"])
+        // First among the others when nothing before it is left.
+        XCTAssertEqual(BackgroundApps.order(running: ["com.apple.Notes"], background: ["com.apple.Safari", "com.example.claude"],
+                                            previous: previous),
+                       ["com.apple.Safari", "com.example.claude", "com.apple.Notes"])
+        // Found when the dock starts: after the running apps, in LaunchServices' order.
+        XCTAssertEqual(BackgroundApps.order(running: ["com.apple.Notes"], background: ["com.example.b", "com.example.a"],
+                                            previous: []),
+                       ["com.apple.Notes", "com.example.b", "com.example.a"])
+        XCTAssertEqual(BackgroundApps.order(running: ["a", "b"], background: [], previous: ["b", "a"]), ["a", "b"],
+                       "running apps keep their own order")
+    }
+
+    func testLabelUsesTheDocksWords() {
+        XCTAssertEqual(BackgroundApps.label(dockPath: "/nonexistent/Dock.app"), "Running in Background")
+        XCTAssertFalse(BackgroundApps.label().isEmpty)
+        XCTAssertNotEqual(BackgroundApps.label(), "RUNNING_IN_BACKGROUND")
+    }
+}
+
 // MARK: - Dock menus
 
 private func titles(_ items: [DockMenuItem]) -> [String] {
